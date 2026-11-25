@@ -1587,6 +1587,7 @@
   // slider was last left at above silent, for the speaker to bring back after it was taken to 0. With no storage it plays at full
   const VOL = (() => {
     const v = { level: 1, muted: false, back: 1 }, subs = new Set(), KEY = 'nocstudio.volume';
+    let rest = 0;  // the wait before a video's own slider, at rest, is told to the Studio
     const take = (o) => {
       if (!o || typeof o !== 'object') return;
       const n = (x) => (typeof x === 'number' && isFinite(x) ? Math.min(1, Math.max(0, x)) : null);
@@ -1611,8 +1612,29 @@
       // the speaker: mute, or bring the sound back at the level before
       toggle() { if (v.muted || v.level <= 0) { v.muted = false; if (v.level <= 0) v.level = v.back || 1; } else v.muted = true; save(); keep(); },
       silent: () => v.muted || v.level <= 0,
+      // a video's own controls moved it: kept as the slider is, and told to the Studio once it rests
+      set(level, muted) {
+        v.level = Math.min(1, Math.max(0, +level || 0)); v.muted = !!muted;
+        if (v.level > 0) v.back = v.level;
+        save(); clearTimeout(rest); rest = setTimeout(keep, 500);
+      },
     };
   })();
+  // a <video> with the browser's own controls plays at the kept volume, and a change made on it is kept for the next one
+  function keptVolume(el) {
+    const loud = () => { if (!el.isConnected && el.dataset.shown) { off(); return; } el.volume = VOL.v.level; el.muted = VOL.v.muted; };
+    const off = VOL.on(loud); loud(); setTimeout(() => { el.dataset.shown = '1'; }, 0);  // it is on the page by then; once off it, it lets go of the volume
+    const me = { stop: () => el.pause() };
+    el.addEventListener('volumechange', () => {
+      if (Math.abs(el.volume - VOL.v.level) > 1e-3 || el.muted !== VOL.v.muted) VOL.set(el.volume, el.muted);
+    });
+    el.addEventListener('play', () => {
+      players.add(me);
+      for (const o of players) if (o !== me) o.stop();  // one sound at a time
+    });
+    el.addEventListener('pause', () => players.delete(me));
+    return el;
+  }
   // the speaker that mutes and brings the sound back, and the slider from silent to full, for a play bar. onSpace plays
   // or holds; watch(fn) is how the player tells it the volume moved
   function volumeControl(onSpace, watch) {
@@ -3564,7 +3586,7 @@
       }
       let facts = null;
       if (f.kind === 'video') {  // with its sound: a cut is judged heard; the first frame shows before it plays, and its length and size by its name
-        const v = h('video', { class: 'media', src: f.url + '#t=0.001', controls: true, playsinline: true, preload: 'metadata' });
+        const v = keptVolume(h('video', { class: 'media', src: f.url + '#t=0.001', controls: true, playsinline: true, preload: 'metadata' }));
         facts = h('span', { class: 'sub muted' });
         v.addEventListener('loadedmetadata', () => { const s = v.duration, m = Math.floor(s / 60), sec = Math.round(s - m * 60);
           facts.textContent = (isFinite(s) ? m + ':' + String(sec).padStart(2, '0') : '') + (v.videoWidth ? ' · ' + v.videoWidth + ' × ' + v.videoHeight : ''); });
@@ -3958,7 +3980,7 @@
         views.push(p); stage.append(p.el);
       }
     } else if (file.kind === 'video') {
-      stage.append(h('video', { class: 'media', src: API.src(fileUrl(b.id, file.path)), controls: true, loop: true, muted: true, playsinline: true, preload: 'auto' }));
+      stage.append(keptVolume(h('video', { class: 'media', src: API.src(fileUrl(b.id, file.path)), controls: true, loop: true, playsinline: true, preload: 'auto' })));
     } else if (file.kind === 'text') {
       const holder = h('div', { class: 'option' }, 'Loading');
       API.bytes(fileUrl(b.id, file.path)).then((buf) => holder.replaceWith(textCard(cand, new TextDecoder().decode(buf)))).catch(() => holder.replaceChildren('Could not read the file.'));
