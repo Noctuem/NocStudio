@@ -115,6 +115,7 @@ def main() -> int:
         tmp = Path(tmp)
         os.environ["STUDIO_CLAUDE_SETTINGS"] = str(tmp / "claude" / "settings.json")  # never the user's own
         os.environ["STUDIO_CODEX_HOOKS"] = str(tmp / "codex" / "hooks.json")
+        os.environ["STUDIO_PUSH_STATE"] = str(tmp / "push_state.json")  # never this copy's own keys and browsers
         home, proj, src = tmp / "studio", tmp / "proj", tmp / "src"
         proj.mkdir(); src.mkdir()
         studio = Studio.init(home, "Self-test", str(proj))
@@ -2244,6 +2245,235 @@ def main() -> int:
         codex(session_id="c-1", cwd=str(cproj), hook_event_name="Interrupt", turn_id="t2")
         check(busy["doing"] == "bash -lc ls" and board.sessions(cstudio)[0]["state"] == "waiting",
               "a Codex turn the user stops goes back to waiting")
+        # ---------------------------------------------------------------- push notifications (push.py, webpush.py)
+        # every request goes through a stand-in for the network: nothing leaves this machine
+        import contextlib
+        import email.header
+        import io
+        from studiolib import push, webpush
+        wire, codes = [], {}
+
+        class Answer:
+            def __init__(self, code):
+                self.status = code
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def getcode(self):
+                return self.status
+
+        def fake_open(req, timeout=None):
+            wire.append({"url": req.full_url, "headers": {k.lower(): v for k, v in req.header_items()}, "body": req.data})
+            code = codes.get(req.full_url, 201 if "push.example.test" in req.full_url else 200)
+            if code >= 400:
+                raise urllib.error.HTTPError(req.full_url, code, "no", {}, None)
+            return Answer(code)
+        push.OPENER = fake_open
+        rfc = webpush.unb64u
+        rfc_private = int.from_bytes(rfc("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw"), "big")
+        rfc_body = webpush.encrypt(b"When I grow up, I want to be a watermelon",
+                                   rfc("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"),
+                                   rfc("BTBZMqHH6r4Tts7J_aSIgg"), salt=rfc("DGv6ra1nlYgDCS1FRnbzlw"), as_private=rfc_private)
+        check(webpush.b64u(rfc_body) == "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN",
+              "Web Push encryption gives RFC 8291's worked example, byte for byte")
+        check(webpush.aes_gcm(bytes(16), bytes(12), b"").hex() == "58e2fccefa7e3061367f1d57a4e7455a"
+              and webpush.aes_gcm(bytes(16), bytes(12), bytes(16)).hex() == "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
+              "AES-128-GCM gives NIST's test vectors")
+        signer, signer_pub = webpush.new_key()
+        signed = webpush.sign(signer, b"a claim")
+        check(webpush.verify(signer_pub, b"a claim", signed) and not webpush.verify(signer_pub, b"another claim", signed),
+              "an ES256 signature checks out, and not for other words")
+        code_text = Path(webpush.__file__).read_text(encoding="utf-8") + Path(push.__file__).read_text(encoding="utf-8")
+        check("import cryptography" not in code_text and "from cryptography" not in code_text and "pywebpush" not in code_text,
+              "push needs no package: the server's plain python image sends it")
+
+        browser_d, browser_pub = webpush.new_key()
+        browser_auth = os.urandom(16)
+        browser = {"endpoint": "https://push.example.test/sub/one", "keys": {"p256dh": webpush.b64u(browser_pub), "auth": webpush.b64u(browser_auth)}}
+
+        def opened(body: bytes) -> dict:
+            """What the browser reads out of a push message, worked out the way RFC 8291 says a browser does."""
+            salt, server_pub, data = body[:16], body[21:86], body[86:]
+            ikm = webpush.hkdf(browser_auth, webpush.ecdh(browser_d, server_pub), b"WebPush: info\0" + browser_pub + server_pub, 32)
+            cek = webpush.hkdf(salt, ikm, b"Content-Encoding: aes128gcm\0", 16)
+            nonce = webpush.hkdf(salt, ikm, b"Content-Encoding: nonce\0", 12)
+            plain = webpush.aes_gcm(cek, nonce, data[:-16])[:-16]
+            assert webpush.aes_gcm(cek, nonce, plain)[-16:] == data[-16:], "the tag does not match"
+            try:  # and by a C library, where one is installed
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                assert AESGCM(cek).decrypt(nonce, data, b"") == plain
+            except ImportError:
+                pass
+            assert plain.endswith(b"\x02")
+            return json.loads(plain[:-1])
+
+        # what lands in Needs you is pushed once, ever; what was there before is not
+        ph = Studio.init(tmp / "push-studio", "Push-test", str(tmp / "nowhere"))
+        ph.set_hand("before", title="There before the first look", kind="info")
+        page_url = "https://studio.example.test/push-test/"
+        station = push.Station(lambda: [(ph.home, page_url)])
+        first = station.check()
+        check(first == [] and "ask:before" in push.peek()["homes"][str(ph.home.resolve())]["keys"] and not wire,
+              "the first look at a Studio only learns what waits there, and sends nothing")
+        ph.set_hand("while-off", title="Filed with nowhere to send", kind="play")
+        check(station.check() == [] and not wire, "with no way set up, nothing is sent, and what landed is seen")
+        (tmp / "studio.local.toml").write_text('[push]\nntfy_priority = 5\nwebhook_headers = { X-Push-Secret = "env:SELFTEST_PUSH_SECRET" }\n', encoding="utf-8")
+        os.environ["SELFTEST_PUSH_SECRET"] = "s3cret"
+        push.set_addresses(ntfy="https://ntfy.example.test/secret-topic", webhook="https://hooks.example.test/in")
+        check(station.check() == [] and not wire, "turning push on sends nothing for what already waits")
+        ph.set_hand("try-door", title="Try the new door", kind="play")
+        got = station.check()
+        by = {w["url"]: w for w in wire}
+        nt, hook = by.get("https://ntfy.example.test/secret-topic"), by.get("https://hooks.example.test/in")
+        title = str(email.header.make_header(email.header.decode_header(nt["headers"]["title"]))) if nt else ""
+        check(len(got) == 2 and all(r["ok"] for r in got) and len(wire) == 2 and nt and title == "Push-test · New card in Inbox"
+              and nt["body"].decode() == "Try the new door (to try)" and nt["headers"]["priority"] == "5"
+              and nt["headers"]["tags"] == "inbox_tray" and nt["headers"]["click"] == page_url + "#ask.try-door",
+              "a new ask goes to ntfy once, with its title, priority, tag and the link that opens it")
+        payload = json.loads(hook["body"]) if hook else {}
+        check(hook and hook["headers"]["content-type"] == "application/json" and hook["headers"]["x-push-secret"] == "s3cret"
+              and set(payload) == {"content", "text", "title", "body", "url", "project", "batch_id", "key", "kind"}
+              and payload["title"] == "Push-test · New card in Inbox" and payload["body"] == "Try the new door (to try)"
+              and payload["url"] == page_url + "#ask.try-door" and payload["project"] == "Push-test" and payload["key"] == "ask:try-door"
+              and payload["batch_id"] == "" and page_url + "#ask.try-door" in payload["content"],
+              "and to the webhook as JSON, with the headers studio.local.toml names, a secret read from the environment")
+        wire.clear()
+        again = station.check()
+        restarted = push.Station(lambda: [(ph.home, page_url)]).check()
+        check(again == [] and restarted == [] and not wire, "a second look sends nothing, and neither does a restart")
+        ph.answer_hand("try-door", "done")
+        station.check()
+        ph.answer_hand("try-door", "reopen")
+        check(station.check() == [] and not wire, "an ask the user put back themselves is not pushed again")
+        make_png(src / "door_a.png", 256, 70); make_png(src / "door_b.png", 256, 140)
+        door = ph.new_batch("door", title="Pick a door", kind="image", ask="Which door?", look_at=["The door"])
+        ph.add_candidate(door["id"], [src / "door_a.png"], title="A")
+        ph.add_candidate(door["id"], [src / "door_b.png"], title="B")
+        check(station.check() == [] and not wire, "a batch still being made is not pushed")
+        ph.publish(door["id"])
+        station.check()
+        hooked = [json.loads(w["body"]) for w in wire if w["url"] == "https://hooks.example.test/in"]
+        check(len(wire) == 2 and len(hooked) == 1 and hooked[0]["batch_id"] == door["id"] and hooked[0]["body"] == "Pick a door (to judge)"
+              and hooked[0]["url"] == page_url + "#b." + door["id"], "a batch filed here is pushed the moment it is in the inbox, and opens on it")
+        wire.clear()
+        for i in range(4):
+            ph.set_hand(f"many-{i}", title=f"Chore {i}", kind="action")
+        station.check()
+        check(len(wire) == 2 and json.loads(wire[1]["body"])["title"] == "Push-test · 4 new cards in Inbox"
+              and "and 1 more" in json.loads(wire[1]["body"])["body"], "four at once make one message that counts them, not four")
+        wire.clear()
+
+        # a batch filed on the PC reaches the server's copy through git, and is pushed from there at once
+        far_push = tmp / "far-push.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(far_push)], check=True, capture_output=True)
+        pc_side = Studio.init(tmp / "push-pc", "Synced", str(tmp / "nowhere"))
+        subprocess.run(["git", "-C", str(pc_side.home), "init", "-q"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(pc_side.home), "remote", "add", "origin", str(far_push)], check=True, capture_output=True)
+        sync.setup(pc_side)
+        pc_side.save("First")
+        far_copy = tmp / "push-server"
+        subprocess.run(["git", "clone", "-q", str(far_push), str(far_copy)], check=True, capture_output=True)
+        (far_copy / "studio.local.toml").write_text('site = "p"\n', encoding="utf-8")
+        sync.setup(Studio(far_copy))
+        watching = push.Station(lambda: [(far_copy, "https://studio.example.test/synced/")], every=3600).start()
+        for _ in range(100):
+            if str(far_copy.resolve()) in push.peek().get("homes", {}):
+                break
+            time.sleep(0.05)
+        make_png(src / "gate_a.png", 256, 30); make_png(src / "gate_b.png", 256, 200)
+        gate = pc_side.new_batch("gate", title="Pick a gate", kind="image", ask="Which gate?", look_at=["The gate"])
+        pc_side.add_candidate(gate["id"], [src / "gate_a.png"], title="A")
+        pc_side.add_candidate(gate["id"], [src / "gate_b.png"], title="B")
+        pc_side.publish(gate["id"])
+        pc_side.save("A gate to judge")
+        took = sync.step(Studio(far_copy), "always")["took"]
+        for _ in range(200):
+            if len(wire) >= 2:
+                break
+            time.sleep(0.05)
+        watching.stop()
+        synced = [json.loads(w["body"]) for w in wire if w["url"] == "https://hooks.example.test/in"]
+        check(took and len(synced) == 1 and synced[0]["batch_id"] == gate["id"] and synced[0]["project"] == "Synced"
+              and synced[0]["url"] == "https://studio.example.test/synced/#b." + gate["id"],
+              "a batch that arrives from the other copy by a sync is pushed as soon as the sync takes it, not at the next look")
+        wire.clear()
+
+        # the page's routes: this browser's subscription, a test, and the worker
+        pushd = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        pushd.RequestHandlerClass = server.make_handler(ph.home, {f"127.0.0.1:{pushd.server_address[1]}"}, quiet=True)
+        threading.Thread(target=pushd.serve_forever, daemon=True).start()
+        pbase = f"http://127.0.0.1:{pushd.server_address[1]}/"
+        status, keyed = http("GET", pbase + "api/push/key")
+        check(status == 200 and len(keyed["key"]) == 87 and webpush.decode_point(rfc(keyed["key"]))
+              and http("GET", pbase + "api/push/key")[1]["key"] == keyed["key"], "the page gets this copy's Web Push key, made once and kept")
+        status, subbed = http("POST", pbase + "api/push/subscribe", {"subscription": browser, "base": "https://studio.example.test/", "agent": "test"})
+        bad, _ = http("POST", pbase + "api/push/subscribe", {"subscription": dict(browser, keys={"p256dh": "AAAA", "auth": "AAAA"})})
+        check(status == 200 and subbed["subscribed"] == 1 and subbed["this"] and bad == 400
+              and http("GET", pbase + "api/push?endpoint=" + urllib.parse.quote(browser["endpoint"]))[1]["this"],
+              "a browser subscribes from the page, once, and a subscription with keys no browser makes is refused")
+        status, tested = http("POST", pbase + "api/push/test", {"endpoint": browser["endpoint"], "page": "https://studio.example.test/push-test/"})
+        web = next((w for w in wire if w["url"] == browser["endpoint"]), None)
+        auth = web["headers"].get("authorization", "") if web else ""
+        token = auth[len("vapid t="):auth.index(",")] if auth.startswith("vapid t=") and "," in auth else ""
+        claims = json.loads(rfc(token.split(".")[1])) if token.count(".") == 2 else {}
+        check(status == 200 and tested["ok"] and {r["way"] for r in tested["results"]} == {"web", "ntfy", "webhook"}
+              and all(r["ok"] for r in tested["results"]), "Send test push reaches this browser, ntfy and the webhook, and says so for each")
+        check(web and web["headers"]["content-encoding"] == "aes128gcm" and web["headers"]["ttl"] and web["headers"]["urgency"] == "high"
+              and auth.endswith("k=" + keyed["key"]) and webpush.verify(rfc(keyed["key"]), token.rsplit(".", 1)[0].encode(), rfc(token.rsplit(".", 1)[1]))
+              and claims.get("aud") == "https://push.example.test" and claims.get("sub") == "https://studio.example.test" and claims.get("exp", 0) > time.time(),
+              "the Web Push request carries a VAPID token for that push service, signed with the key the browser was given")
+        check(web and opened(web["body"]) == {"title": "NocStudio · Test", "body": "Push works. New cards in the Inbox will arrive like this.",
+                                              "url": "https://studio.example.test/push-test/", "tag": "test"},
+              "and the browser can open what it carries: the title, the words and the page a tap opens")
+        wire.clear()
+        codes[browser["endpoint"]] = 410
+        ph.set_hand("after-gone", title="After the browser left", kind="info")
+        station.check()
+        check(http("GET", pbase + "api/push")[1]["subscribed"] == 0 and len(wire) == 3,
+              "a browser the push service says is gone is dropped, and ntfy and the webhook still get the card")
+        codes.clear(); wire.clear()
+        http("POST", pbase + "api/push/subscribe", {"subscription": browser})
+        status, _ = http("POST", pbase + "api/push/unsubscribe", {"endpoint": browser["endpoint"]})
+        bad_addr, said = http("POST", pbase + "api/push/settings", {"ntfy": "ftp://example.test/x"})
+        check(status == 200 and http("GET", pbase + "api/push")[1]["subscribed"] == 0 and bad_addr == 400 and "https" in said["error"]
+              and push.settings()["ntfy"] == "https://ntfy.example.test/secret-topic", "Push off forgets the browser, and an address that is not a web address is refused")
+        with urllib.request.urlopen(pbase + "web/sw.js", timeout=5) as res:
+            worker_ok = res.headers.get("Service-Worker-Allowed") == "../" and b"notificationclick" in res.read()
+        with urllib.request.urlopen(pbase, timeout=5) as res:
+            index_ok = b"web/push.js" in res.read()
+        check(worker_ok and index_ok, "the page loads the Push button, and the worker may cover the page above web/")
+        pushd.shutdown(); pushd.server_close()
+        menu_srv = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        menu_srv.RequestHandlerClass = server.menu_handler(server.studios_by_name([ph.home]), {f"127.0.0.1:{menu_srv.server_address[1]}"})
+        threading.Thread(target=menu_srv.serve_forever, daemon=True).start()
+        mbase = f"http://127.0.0.1:{menu_srv.server_address[1]}/"
+        s1, on_menu = http("GET", mbase + "api/push")
+        s2, on_page = http("GET", mbase + "push-test/api/push")
+        s3, set_menu = http("POST", mbase + "api/push/settings", {"webhook": ""})
+        with urllib.request.urlopen(mbase, timeout=5) as res:
+            hub_ok = b"web/push.js" in res.read()
+        check(s1 == s2 == s3 == 200 and on_menu["key"] == on_page["key"] and set_menu["webhook"] == "" and push.settings()["webhook"] == "" and hub_ok,
+              "the menu of several Studios has the same Push settings as each Studio under it")
+        menu_srv.shutdown(); menu_srv.server_close()
+
+        # the command line: studio.py notify
+        import studio as studio_cli
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = studio_cli.main(["--home", str(ph.home), "notify", "test"])
+        check(code == 0 and "sent      ntfy" in out.getvalue() and len(wire) == 1 and wire[0]["url"] == "https://ntfy.example.test/secret-topic",
+              "`studio.py notify test` sends a test every way that is set up")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            studio_cli.main(["--home", str(ph.home), "notify", "set", "--ntfy", ""])
+            studio_cli.main(["--home", str(ph.home), "notify"])
+        check("ntfy      (none)" in out.getvalue() and push.settings()["ntfy"] == "", "`studio.py notify set` changes where pushes go, and `notify` shows it")
+        push.OPENER = urllib.request.urlopen
+        (tmp / "studio.local.toml").unlink()
     print("\nAll good." if not FAILED else f"\n{len(FAILED)} step(s) failed.")
     return 1 if FAILED else 0
 

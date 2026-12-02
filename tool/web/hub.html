@@ -53,7 +53,7 @@
 </style>
 </head>
 <body>
-<header class="top"><span class="brand"><b>Noc</b>Studio</span><span class="spacer"></span><button class="btn small" id="notify-btn" type="button" hidden>Notify</button><button class="btn small usage-btn" id="usage-btn" type="button" hidden>Usage</button></header>
+<header class="top"><span class="brand"><b>Noc</b>Studio</span><span class="spacer"></span><span id="push-slot"></span><button class="btn small" id="notify-btn" type="button" hidden>Notify</button><button class="btn small usage-btn" id="usage-btn" type="button" hidden>Usage</button></header>
 <div class="notepop usagepop" id="usage-pop" role="dialog" aria-label="Usage" hidden></div>
 <main>
   <section>
@@ -156,6 +156,14 @@
 })();
 </script>
 <script src="web/vault.js"></script>
+<script src="web/push.js"></script>
+<script>
+(() => { // push notifications for every Studio here, to this phone or PC with no page open (push.js)
+  if (!window.StudioPush) return;
+  window.StudioPush.setup({ root: './' });
+  document.getElementById('push-slot').replaceWith(window.StudioPush.button());
+})();
+</script>
 <script>
 (() => { // the plan's usage: Claude Code's own /usage, which calls no model, so reading it costs nothing
   const btn = document.getElementById('usage-btn'), pop = document.getElementById('usage-pop');

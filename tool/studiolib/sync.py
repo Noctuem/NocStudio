@@ -227,8 +227,10 @@ def _step(studio: Studio, commit: str = "") -> dict:
     last = read_json(live / "sync.json", {}) or {}
     out["ok"] = last.get("ok", "") if out["error"] else out["at"]  # when it last went through
     write_json(live / "sync.json", out)
-    from . import notefiles
+    from . import notefiles, push
     notefiles.tidy(studio)  # files on notes are not in git: closed ones to the archive, open ones carried across
+    if out["took"]:
+        push.nudge(studio.home)  # what the other copy filed reaches the phone now, not at the next look
     return out
 
 

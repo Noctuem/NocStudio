@@ -684,6 +684,8 @@ details.setup > :not(summary) { margin: 0 14px 12px; }
 /* the plan's usage */
 .usage-btn.hot { border-color: var(--accent); color: var(--accent-fg); }
 .usagepop { gap: 12px; }
+.pushpop { gap: 12px; }
+.pushpop .pushrow { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .usagepop .ubar { display: flex; flex-direction: column; gap: 4px; }
 .usagepop .um { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .usagepop .um span { display: block; height: 100%; background: var(--fg); opacity: 0.7; }

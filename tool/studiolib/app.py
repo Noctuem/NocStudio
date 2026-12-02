@@ -96,6 +96,15 @@ class Hub:
         self.port = self.httpd.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}/"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.push = None  # the watch for push notifications (push.py), on every Studio in the list while the app runs
+
+    def watch_push(self):
+        """Push what lands in Needs you in any Studio in the list, open or not, while the app runs."""
+        from . import push
+        if self.push is None:
+            self.push = push.Station(lambda: [(r["home"], f"http://127.0.0.1:{int(r['port'])}/") for r in setup.studios(self.registry)
+                                              if r.get("home") and r.get("port")]).start()
+        return self.push
 
     def touch(self) -> None:
         self.seen = time.monotonic()
@@ -145,6 +154,8 @@ class Hub:
         return url
 
     def close(self) -> None:
+        if self.push is not None:
+            self.push.stop()
         for httpd in [*self.running.values(), self.httpd]:  # the menu last: a new run of the app waits for its port, and then finds the Studios' free
             httpd.shutdown()
             httpd.server_close()
@@ -160,9 +171,11 @@ class Hub:
             def log_message(self, fmt, *args):
                 pass
 
-            def send(self, body: bytes, ctype: str, status: int = 200):
+            def send(self, body: bytes, ctype: str, status: int = 200, worker: bool = False):
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
+                if worker:  # the push worker: its scope is the menu above web/
+                    self.send_header("Service-Worker-Allowed", "../")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
@@ -203,6 +216,11 @@ class Hub:
                         return self.send_json(talk.usage(fresh="fresh=1" in urlsplit(self.path).query))
                     except talk.TalkError as err:
                         return self.send_json({"error": str(err)}, 502)
+                if parts[:2] == ["api", "push"]:  # push notifications to the phone and the PC (push.py)
+                    from . import push
+                    from .server import split_q
+                    status, out = push.api("GET", parts[2:], query=split_q(self.path))
+                    return self.send_json(out, status)
                 if parts == ["api", "ideas"]:  # whether the menu may start an idea
                     from . import idea
                     return self.send_json({"ideas": bool(idea.hub_settings().get("folder"))})
@@ -215,7 +233,8 @@ class Hub:
                 if parts[0] == "web" and len(parts) > 1:
                     path = (WEB / "/".join(parts[1:])).resolve()
                     if path.is_relative_to(WEB.resolve()) and path.is_file():
-                        return self.send(path.read_bytes(), TYPES.get(path.suffix.lower(), "application/octet-stream"))
+                        return self.send(path.read_bytes(), TYPES.get(path.suffix.lower(), "application/octet-stream"),
+                                         worker=path.name == "sw.js")
                 return self.send_json({"error": "no such page"}, 404)
 
             def do_POST(self):
@@ -227,6 +246,10 @@ class Hub:
                         raise StudioError("request too large")
                     data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                     route = urlsplit(self.path).path
+                    if isinstance(data, dict) and route.startswith("/api/push/"):  # push: this browser, the addresses, a test
+                        from . import push
+                        status, out = push.api("POST", [p for p in route.split("/")[3:] if p], data)
+                        return self.send_json(out, status)
                     if not isinstance(data, dict) or route not in ("/api/open", "/api/dump", "/api/idea", "/api/ui"):
                         return self.send_json({"error": "no such route"}, 404)
                     if route == "/api/ui":  # the Notify switch on the menu: the same one each Studio's Needs you has
@@ -482,6 +505,7 @@ def main(quiet: bool = False) -> int:
             except StudioError as err:
                 print(f"{home}: {err}")
         hub.window = state.get("window") or {}
+        hub.watch_push()
         print(f"{NAME} at {hub.url}, started again on its new code", flush=True)
         keep_current(hub)
         if hub.window:
@@ -499,6 +523,7 @@ def main(quiet: bool = False) -> int:
                 return 0
             hub = Hub(port=0)  # something else holds the usual port
         print(f"{NAME} at {hub.url}")
+        hub.watch_push()
         started = time.monotonic()
         proc = window(hub.url, quiet)
         if proc is not None:

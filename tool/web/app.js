@@ -3497,7 +3497,7 @@
     const setAll = (open) => { asks.querySelectorAll('details').forEach((d) => { d.open = open; OPEN.set(d.dataset.fold, open); }); };
     const next = (now.next || []).map(split);
     const rail = h('aside', { class: 'rail', 'aria-label': 'Needs you' },
-      h('div', { class: 'railhead' }, h('h2', {}, 'Needs you'), owed ? h('span', { class: 'count hot' }, String(owed)) : null, h('span', { class: 'grow' }), notifySwitch(),
+      h('div', { class: 'railhead' }, h('h2', {}, 'Needs you'), owed ? h('span', { class: 'count hot' }, String(owed)) : null, h('span', { class: 'grow' }), pushButton(), notifySwitch(),
         openHands.length > 1 ? [h('button', { class: 'btn small', type: 'button', onclick: () => setAll(true) }, 'Open all'), h('button', { class: 'btn small', type: 'button', onclick: () => setAll(false) }, 'Close all')] : null),
       owed ? asks : h('div', { class: 'empty' }, 'Nothing waiting.'),
       sent.length ? h('div', { class: 'say' }, h('span', {}, sent.length + ' waiting on Claude'), h('code', {}, SAY), copyButton(SAY)) : null,
@@ -5012,6 +5012,14 @@
     el.scrollIntoView({ block: 'center' }); el.classList.add('found'); setTimeout(() => el.classList.remove('found'), 2500);
   }
   if (!STATIC) setInterval(notifyLook, 5000);
+  // push notifications (push.js): to this phone or PC with no page open, and by ntfy or a webhook; the worker's scope is
+  // the menu on a server with several Studios, so one subscription there covers them all
+  let pushReady = false;
+  function pushButton() {
+    if (STATIC || !window.StudioPush || !S.state) return null;
+    if (!pushReady) { window.StudioPush.setup({ root: S.state.hub === '../' ? '../' : './', toast, open: notifyGo }); pushReady = true; }
+    return window.StudioPush.button();
+  }
 
   // -------------------------------------------------------------------- live
   async function pulse() {

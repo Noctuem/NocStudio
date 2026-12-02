@@ -8,3 +8,7 @@ __pycache__/
 .claude/skills/studio/
 .agents/skills/studio/
 CLAUDE.local.md
+
+# push notifications for this copy alone: its private key, the browsers it sends to, what it already sent
+push_state.json
+push_state.json.*

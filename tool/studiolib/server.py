@@ -87,6 +87,7 @@ def make_handler(home: Path, allowed_hosts: set[str], quiet: bool = False, hub: 
             except OSError:
                 return self.fail(404, "no such file")
             ctype = TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            worker = path.name == "sw.js" and path.parent == WEB  # the push worker: its scope is the page above web/
             start, end, status = 0, size - 1, 200
             rng = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", "") or "")
             if rng and size:
@@ -108,6 +109,8 @@ def make_handler(home: Path, allowed_hosts: set[str], quiet: bool = False, hub: 
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Length", str(end - start + 1))
             self.send_header("Cache-Control", "no-cache")
+            if worker:
+                self.send_header("Service-Worker-Allowed", "../")
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.end_headers()
@@ -276,6 +279,9 @@ def make_handler(home: Path, allowed_hosts: set[str], quiet: bool = False, hub: 
                         if not watch or studio.config.get("site"):
                             return self.send_json({"on": False, "notices": []})
                         return self.send_json(watch.look((split_q(self.path).get("can") or [""])[0] == "1"))
+                    if parts[1:2] == ["push"]:  # push notifications to the phone and the PC (push.py)
+                        from . import push
+                        return self.send_json(*reversed(push.api("GET", parts[2:], query=split_q(self.path))))
                     if parts[1:] == ["shares"]:
                         from . import share
                         return self.send_json({"shares": share.listing(studio), "public": bool(share.base_url(studio))})
@@ -390,6 +396,11 @@ def make_handler(home: Path, allowed_hosts: set[str], quiet: bool = False, hub: 
                 if parts == ["api", "idea"]:
                     return self.idea_post(self.studio(), self.body())
                 data = self.body()
+                if parts[:2] == ["api", "push"]:  # this browser's push subscription, the ntfy and webhook addresses, a test
+                    from . import push
+                    self.marks = False  # nothing in the record changes
+                    status, out = push.api("POST", parts[2:], data)
+                    return self.send_json(out, status)
                 if parts == ["api", "share"] and data.get("action") == "check":  # has a new link reached the public server yet: only its id comes from the page
                     from . import share
                     self.marks = False
@@ -513,6 +524,9 @@ def serve(home, port: int = 0, host: str = "", open_browser: bool = False, hosts
     httpd = ThreadingHTTPServer((host, port), make_handler(studio.home, allowed, launch=str(served.get("launch") or ""), watch=watch))
     httpd.daemon_threads = True
     url = f"http://127.0.0.1:{port}/"
+    from . import push
+    page = lambda: push.settings()["url"] or url  # noqa: E731
+    push.Station(lambda: [(studio.home, page())]).start()  # new in Needs you: to the phone and the PC, once each
     syncing = sync.start(studio.home)
     print(f"Studio for {studio.config.get('project')}")
     print(f"  home  {studio.home}")
@@ -689,6 +703,9 @@ def menu_handler(studios: dict, allowed: set[str], launch: str = ""):
             parts = [unquote(p) for p in urlsplit(self.path).path.split("/") if p]
             if not parts:
                 return self.send_file(WEB / "hub.html")
+            if parts[:2] == ["api", "push"]:
+                from . import push
+                return self.send_json(*reversed(push.api("GET", parts[2:], query=split_q(self.path))))
             if parts == ["api", "hub"]:
                 rows = []
                 for slug, home in studios.items():
@@ -705,7 +722,18 @@ def menu_handler(studios: dict, allowed: set[str], launch: str = ""):
         def write(self):
             if self.pass_on("write"):
                 return
-            return self.fail(404, "no such route") if self.guard() else None
+            if not self.guard():
+                return None
+            parts = [unquote(p) for p in urlsplit(self.path).path.split("/") if p]
+            if parts[:2] == ["api", "push"] and self.command == "POST":
+                from . import push
+                try:
+                    data = self.body()
+                except StudioError as err:
+                    return self.fail(400, str(err))
+                status, out = push.api("POST", parts[2:], data)
+                return self.send_json(out, status)
+            return self.fail(404, "no such route")
 
     return Menu
 
@@ -725,6 +753,13 @@ def serve_all(homes, port: int = 0, host: str = "", hosts=()) -> None:
     allowed |= {str(x).lower() for x in [*(served.get("hosts") or []), *hosts] if x}
     httpd = ThreadingHTTPServer((host, port), menu_handler(studios, allowed, launch=str(served.get("launch") or "")))
     httpd.daemon_threads = True
+    from . import push
+
+    def watched() -> list:  # each Studio at the address the page reaches it by, when the page has said (push.learn)
+        base = push.settings()["url"] or push.peek().get("base") or ""
+        base = base if not base or base.endswith("/") else base + "/"
+        return [(home, base + slug + "/") for slug, home in studios.items()]
+    push.Station(watched).start()  # new in Needs you, here or from the PC through git: to the phone and the PC, once each
     for home in studios.values():
         sync.start(home)
     print(f"{len(studios)} Studio{'s' if len(studios) != 1 else ''} at http://127.0.0.1:{port}/   (Ctrl+C stops them)")

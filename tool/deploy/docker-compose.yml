@@ -15,6 +15,10 @@
 #   site = "p"
 #   [serve]
 #   hosts = ["studio-app:8771", "apps.example.com"]
+#
+# Push notifications need nothing more: the page's Push button sets them up, and they are kept in
+# push_state.json and ui.json beside the tool (out of git). The container needs to reach the internet
+# (ntfy, or the browsers' push services) and nothing else.
 
 services:
   studio:

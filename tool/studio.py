@@ -590,6 +590,41 @@ def cmd_motion(a):
         print(f"{a.args[0]}: {cid} loops {ref}")
 
 
+def cmd_notify(a):
+    """Push notifications for what lands in Needs you: where they go, a test, and one look by hand."""
+    from studiolib import push
+    if a.action == "set":
+        if a.ntfy is None and a.webhook is None:
+            raise StudioError("say --ntfy <address> or --webhook <address> (\"\" turns one off)")
+        push.set_addresses(ntfy=a.ntfy, webhook=a.webhook)
+    if a.action == "test":
+        results = push.test()
+        for r in results:
+            print(f"  {'sent' if r['ok'] else 'NOT sent':9} {r['way']}{' (' + r['to'] + ')' if r.get('to') else ''}"
+                  + ("" if r["ok"] else f": {r['error']}"))
+        if not any(r["ok"] for r in results):
+            sys.exit(1)
+        return
+    if a.action == "check":
+        homes = [Path(h) for h in a.homes] or [find_home(a.home)]
+        rows = []
+        for h in homes:
+            s = Studio(h)
+            rows.append((s.home, push.settings()["url"] or f"http://127.0.0.1:{int(s.config.get('port') or 8770)}/"))
+        results = push.check_once(rows)
+        print(f"{len(results)} sent" if results else "Nothing new.")
+        return
+    v, cfg = push.view(), push.settings()
+    print(f"ntfy      {v['ntfy'] or '(none)'}")
+    print(f"webhook   {v['webhook'] or '(none)'}" + (f"  with {', '.join(cfg['webhook_headers'])}" if cfg["webhook_headers"] else ""))
+    print(f"browsers  {v['subscribed']} subscribed to Web Push")
+    print(f"kept in   {push.state_file()}")
+    if v["last"]:
+        print(f"last      {v['last']['at']}  {v['last']['title']}")
+        for r in v["last"]["results"]:
+            print(f"            {'sent' if r['ok'] else 'NOT sent'} {r['way']}" + ("" if r["ok"] else f": {r['error']}"))
+
+
 def cmd_app(a):
     from studiolib import app
     if a.install:
@@ -1139,6 +1174,14 @@ def main(argv=None) -> int:
     c.set_defaults(fn=cmd_note)
 
     c = sub.add_parser("index", help="rewrite INDEX.md and decisions/DECISIONS.md"); c.set_defaults(fn=cmd_index)
+
+    c = sub.add_parser("notify", help="push notifications to the phone and the PC when a card lands in Needs you: show, set, test")
+    c.add_argument("action", nargs="?", default="status", choices=("status", "set", "test", "check"),
+                   help="status (default); set the addresses; test: send one now; check: one look now (the first look only learns what waits)")
+    c.add_argument("homes", nargs="*", help="check: the Studio homes to look at (default: this one)")
+    c.add_argument("--ntfy", default=None, help="set: an ntfy topic address, such as https://ntfy.sh/<a long secret topic>; \"\" for none")
+    c.add_argument("--webhook", default=None, help="set: an address that takes a JSON POST (Discord, Slack, your own); \"\" for none")
+    c.set_defaults(fn=cmd_notify)
 
     args = p.parse_args(today_names(sys.argv[1:] if argv is None else argv))
     try:
