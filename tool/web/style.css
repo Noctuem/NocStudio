@@ -699,3 +699,19 @@ section[hidden] { display: none; }
 .thead:has(> .sharebar) { flex-wrap: wrap; }
 .sharebar select { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 8px; font-size: 12px; }
 .sharebar .btn.wait { opacity: 0.5; }
+/* spoken notes (voice.js): Record, the recording, its state */
+.voice { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.voice[hidden], .voice [hidden] { display: none; }
+.voice .play { flex: none; width: 26px; height: 26px; padding: 0; display: inline-grid; place-items: center; border-radius: 50%; border: 1px solid var(--line); background: var(--surface); cursor: pointer; }
+.voice .play svg { width: 10px; height: 10px; fill: var(--fg); }
+.voice .play.on { background: var(--accent); border-color: var(--accent); } .voice .play.on svg { fill: var(--accent-ink); }
+.voice .vt { font: 12px/1.3 var(--font-mono); font-variant-numeric: tabular-nums; color: var(--muted); overflow-wrap: anywhere; }
+.voice .vt.bad { color: var(--bad); }
+.btn.rec { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.btn.rec .dot { width: 9px; height: 9px; border-radius: 50%; background: #ff453a; flex: none; }
+.btn.rec.on { border-color: #ff453a; color: var(--fg); background: color-mix(in srgb, #ff453a 16%, transparent); }
+.btn.rec.on .dot { border-radius: 2px; animation: recbeat 1.2s ease-in-out infinite; }
+@keyframes recbeat { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .btn.rec.on .dot { animation: none; } }
+.marknote { flex-wrap: wrap; } .marknote .voice { flex: none; align-self: center; }
+.noteline { display: flex; flex-direction: column; gap: 6px; min-width: 0; }

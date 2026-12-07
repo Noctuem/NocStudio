@@ -19,6 +19,8 @@ TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf
          ".html": "text/html; charset=utf-8", ".json": "application/json", ".md": "text/markdown; charset=utf-8",
          ".txt": "text/plain; charset=utf-8", ".glb": "model/gltf-binary", ".gltf": "model/gltf+json",
          ".wav": "audio/wav", ".ogg": "audio/ogg", ".mp3": "audio/mpeg", ".flac": "audio/flac",
+         ".m4a": "audio/mp4", ".aac": "audio/aac", ".opus": "audio/ogg", ".oga": "audio/ogg", ".weba": "audio/webm",
+         ".webmanifest": "application/manifest+json",
          ".mp4": "video/mp4", ".webm": "video/webm", ".png": "image/png", ".jpg": "image/jpeg",
          ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".svg": "image/svg+xml"}
 MAX_BODY = 2 * 1024 * 1024
@@ -52,6 +54,16 @@ def launch_info(studio: Studio, url: str) -> dict | None:
             "why": "" if ok else f"The launcher takes folder names of letters, digits, dots, dashes, underscores and single spaces; “{name}” has something else in it."}
 
 
+def manifest(up: str) -> dict:
+    """What a phone installs as the NocStudio app. `up` is the way from web/ to the page the app opens at: the
+    menu when several Studios are served, so the app is one and the same from the menu and from any project."""
+    return {"name": "NocStudio", "short_name": "NocStudio", "start_url": up, "scope": up, "display": "standalone",
+            "background_color": "#09090b", "theme_color": "#09090b",
+            "icons": [{"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+                      {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+                      {"src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}]}
+
+
 def make_handler(home: Path, allowed_hosts: set[str], quiet: bool = False, hub: str = "", seen=None, launch: str = "",
                  watch: "Watch | None" = None):
     """`hub` is the Studio app's menu, when this Studio was started from it; `seen` is called on every request.
@@ -69,10 +81,10 @@ def make_handler(home: Path, allowed_hosts: set[str], quiet: bool = False, hub: 
         def studio(self) -> Studio:
             return Studio(home)  # read fresh: Claude Code edits these files while the page is open
 
-        def send_json(self, data, status=200):
+        def send_json(self, data, status=200, ctype="application/json; charset=utf-8"):
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -128,6 +140,16 @@ def make_handler(home: Path, allowed_hosts: set[str], quiet: bool = False, hub: 
                     except (BrokenPipeError, ConnectionResetError):
                         return
                     left -= len(chunk)
+
+        def upload(self, most: int) -> bytes:
+            """A file the page sends as it is (a recording): all of it, up to `most` bytes."""
+            length = self.headers.get("Content-Length")
+            if length is None or not length.isdigit():
+                raise StudioError("send the file with its length")
+            if int(length) > most:
+                self.close_connection = True  # what was sent is not read
+                raise StudioError(f"the file is over {most // (1024 * 1024)} MB")
+            return self.rfile.read(int(length))
 
         def under(self, root: Path, rel: str) -> Path | None:
             root = root.resolve()
@@ -267,11 +289,17 @@ def make_handler(home: Path, allowed_hosts: set[str], quiet: bool = False, hub: 
                 if not parts:
                     return self.send_file(WEB / "index.html")
                 head = parts[0]
+                if parts == ["web", "manifest.json"]:  # under a menu of Studios the app is the menu's: one app for them all
+                    return self.send_json(manifest("../../" if hub == "../" else "../"), ctype="application/manifest+json")
                 if head == "web" and len(parts) > 1:
                     path = self.under(WEB, "/".join(parts[1:]))
                     return self.send_file(path) if path else self.fail(404, "no such file")
                 if head == "api":
                     studio = self.studio()
+                    if parts[1:] == ["voice"]:  # whether spoken notes can be turned into words here; asked as a recording starts
+                        from . import voice
+                        voice.warm()
+                        return self.send_json(voice.status())
                     if parts[1:] == ["state"]:
                         return self.send_json(dict(studio.state(), hub=hub, launch=launch_info(studio, launch),
                                                    notify=bool(watch) and not studio.config.get("site")))
@@ -391,11 +419,42 @@ def make_handler(home: Path, allowed_hosts: set[str], quiet: bool = False, hub: 
                     with LOCK:
                         self.studio().put_mark_picture(parts[2], parts[4], parts[5], data)
                     return self.send_json({"ok": True})
+                if len(parts) == 6 and parts[:2] == ["api", "batch"] and parts[3] == "voice" and self.command == "PUT":
+                    from .store import VOICE_MAX  # a note spoken on a mark, a colour or the candidate: kept at once; nothing sent takes it away
+                    data = self.upload(VOICE_MAX)
+                    ext = (parse_qs(split.query).get("ext") or [""])[0].lower()
+                    with LOCK:
+                        name = self.studio().put_voice(parts[2], parts[4], parts[5], ext, data)
+                    return self.send_json({"ok": True, "file": name})
+                if parts == ["api", "voice"] and self.command == "PUT":  # the words of a recording that is kept nowhere (a note from the Library)
+                    from . import voice
+                    from .store import VOICE_EXT, VOICE_MAX
+                    import uuid
+                    self.marks = False
+                    data = self.upload(VOICE_MAX)
+                    ext = (parse_qs(split.query).get("ext") or [""])[0].lower()
+                    if ext not in VOICE_EXT or not data:
+                        raise StudioError("send a recording")
+                    tmp = self.studio().home / "live" / "voice" / f"{uuid.uuid4().hex}.{ext}"
+                    tmp.parent.mkdir(parents=True, exist_ok=True)
+                    tmp.write_bytes(data)
+                    try:
+                        return self.send_json(dict(voice.transcribe(tmp), ok=True))
+                    except voice.VoiceError as err:
+                        return self.fail(502, str(err))
+                    finally:
+                        tmp.unlink(missing_ok=True)
                 if parts[:2] == ["api", "talk"]:
                     return self.talk_post(self.studio(), parts[2:], self.body())
                 if parts == ["api", "idea"]:
                     return self.idea_post(self.studio(), self.body())
                 data = self.body()
+                if len(parts) == 6 and parts[:2] == ["api", "batch"] and parts[3] == "voice":  # the words of a kept recording: it may take a while, and holds nothing else up
+                    from . import voice
+                    try:
+                        return self.send_json(dict(self.studio().transcribe_voice(parts[2], parts[4], parts[5]), ok=True))
+                    except voice.VoiceError as err:
+                        return self.fail(502, str(err))
                 if parts[:2] == ["api", "push"]:  # this browser's push subscription, the ntfy and webhook addresses, a test
                     from . import push
                     self.marks = False  # nothing in the record changes
@@ -714,9 +773,17 @@ def menu_handler(studios: dict, allowed: set[str], launch: str = ""):
                     except StudioError as err:
                         rows.append({"name": slug, "url": slug + "/", "missing": True, "why": str(err)})
                 return self.send_json({"studio_hub": True, "served": True, "studios": rows, "ui": Studio.ui()})
+            if parts == ["web", "manifest.json"]:
+                return self.send_json(manifest("../"), ctype="application/manifest+json")
             if parts[0] == "web" and len(parts) > 1:
                 path = self.under(WEB, "/".join(parts[1:]))
                 return self.send_file(path) if path else self.fail(404, "no such file")
+            if len(parts) == 1 and self.path.split("?")[0].endswith("/"):  # a Studio no longer served here (a kept place, an old link): the menu
+                self.send_response(302)
+                self.send_header("Location", "../?hub=1")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
             return self.fail(404, "no such page")
 
         def write(self):

@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 from . import notes as notebox
@@ -71,6 +72,10 @@ MARK_SPANS = 40  # marks kept on one sound or clip
 MARK_ID = re.compile(r"m[0-9]{1,6}")  # a mark's own name: given once by the page, and the name of its picture
 MARK_SHOT = re.compile(r"m[0-9]{1,6}(-middle|-end)?")  # a mark's own picture: its first frame, and with a box its middle and last ones
 BOX_PARTS = (("-middle", "middle"), ("-end", "last"))  # the pictures of a box on a stretch besides its first frame, and what they show
+VOICE_KEY = re.compile(r"m[0-9]{1,6}|red|yellow|green|blue|purple|note")  # what a spoken note is on: a mark on a sound or a clip, a colour, or the candidate's own note
+VOICE_EXT = ("weba", "webm", "m4a", "mp4", "aac", "ogg", "oga", "opus", "mp3", "wav")  # what a browser records in, by the name it is kept under
+VOICE_MAX = 32 * 1024 * 1024
+VOICE_FRESH = 120  # seconds a recording is safe from pruning: the draft that names it is still on its way
 BOX_LEAST = 0.005  # a box narrower or lower than this share of the frame cannot be seen, and is dropped
 BOX_SAY = ("A mark on a clip may carry a box: the part of the screen the user points at, on screen for the whole of that "
            "mark. Its place is given as shares of the frame from its top left corner (left, top, width, height), and its "
@@ -111,6 +116,23 @@ DEFAULT_CONFIG = {
 
 class StudioError(Exception):
     """A problem the person at the keyboard can fix; the message says how."""
+
+
+def clean_voice(raw, key: str) -> dict | None:
+    """A spoken note as the verdict keeps it: the recording's name beside the marks, its length, and the words as
+    they were transcribed (the note itself holds the words as the user left them)."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("file"), str):
+        return None
+    stem, _, ext = raw["file"].rpartition(".")
+    if stem != key or ext not in VOICE_EXT or not VOICE_KEY.fullmatch(key):
+        return None
+    out = {"file": raw["file"]}
+    sec = raw.get("seconds")
+    if isinstance(sec, (int, float)) and not isinstance(sec, bool) and 0 < sec <= 3600:
+        out["seconds"] = round(float(sec), 1)
+    if isinstance(raw.get("text"), str) and raw["text"].strip():
+        out["text"] = raw["text"].strip()[:8000]
+    return out
 
 
 def clean_marks(raw) -> dict | None:
@@ -181,6 +203,11 @@ def clean_marks(raw) -> dict | None:
                 moments[c] = {"clip": mo["clip"][:200], "t": round(float(mo["t"]), 3), "length": round(float(mo["length"]), 3)}
         if moments:
             out["moments"] = moments
+    voice = {c: v for c in MARK_COLOURS for v in [clean_voice((raw.get("voice") or {}).get(c), c) if isinstance(raw.get("voice"), dict) else None] if v}
+    if voice:  # a note spoken on a colour: the recording, beside the marks' pictures
+        out["voice"] = voice
+        for c in voice:
+            notes.setdefault(c, "")
     return out if notes or where else None
 
 
@@ -253,6 +280,8 @@ def clean_timeline(raw: dict) -> dict | None:
                     strokes.append({"c": k["c"], "r": float(k["r"]) if num(k.get("r")) and 0 < k["r"] < 100_000 else 1.0, "p": pts})
             if strokes:
                 span["strokes"] = strokes
+        if clean_voice(s.get("voice"), s["id"]):  # a note spoken on this mark
+            span["voice"] = clean_voice(s["voice"], s["id"])
         seen.add(s["id"])
         spans.append(span)
     spans.sort(key=lambda x: (x["t0"], x["t1"], int(x["id"][1:])))  # in time order: the page numbers them 1, 2, 3 this way
@@ -290,7 +319,7 @@ def box_text(row: dict, marks: dict) -> str:
 def marks_say(marks) -> bool:
     """Whether the marks on a clip or a sound say anything by themselves: a note, a Cut or a Keep."""
     spans = (marks or {}).get("spans") if isinstance(marks, dict) else None
-    return any(isinstance(s, dict) and (s.get("note") or s.get("tag") in ("cut", "keep")) for s in spans or [])
+    return any(isinstance(s, dict) and (s.get("note") or s.get("voice") or s.get("tag") in ("cut", "keep")) for s in spans or [])
 
 
 def clock(t: float) -> str:
@@ -833,8 +862,108 @@ class Studio:
             for path in folder.glob("*.png"):
                 if path.stem not in live:
                     path.unlink(missing_ok=True)
+            entry = verdict["candidates"].get(cand["id"]) or {}
+            spoken = {s["id"] for s in marks.get("spans") or [] if s.get("voice")} | set(marks.get("voice") or {}) | ({"note"} if entry.get("voice") else set())
+            for path in folder.iterdir():  # the recordings of spoken notes, and the words beside each
+                key = path.name.split(".")[0]
+                if path.suffix == ".png" or not VOICE_KEY.fullmatch(key) or key in spoken:
+                    continue
+                try:
+                    if time.time() - path.stat().st_mtime > VOICE_FRESH:  # a new one may be ahead of the draft that names it
+                        path.unlink()
+                except OSError:
+                    pass
             if not any(folder.iterdir()):
                 folder.rmdir()
+
+    # ---------------------------------------------------------------- spoken notes
+    def voice_dir(self, batch_id: str, cid: str) -> Path:
+        return self.batch_dir(batch_id) / "marks" / safe_id(cid, "candidate")
+
+    def voice_file(self, batch_id: str, cid: str, key: str) -> Path | None:
+        """The recording of the note spoken on one mark, colour or candidate ("note"), if there is one."""
+        if not VOICE_KEY.fullmatch(str(key)):
+            raise StudioError(f"{key!r} is not a mark, a colour or the note")
+        folder = self.voice_dir(batch_id, cid)
+        return next((p for ext in VOICE_EXT for p in [folder / f"{key}.{ext}"] if p.is_file()), None)
+
+    def put_voice(self, batch_id: str, cid: str, key: str, ext: str, data: bytes) -> str:
+        """Keep a recording (the one before it goes); an empty one takes it away. Returns the name it is kept under."""
+        batch = self.load_batch(batch_id)
+        if batch["status"] == "processed":
+            raise StudioError("this batch is closed")
+        if cid not in [c["id"] for c in batch.get("candidates", [])]:
+            raise StudioError(f"no candidate {cid!r} in {batch_id}")
+        if not VOICE_KEY.fullmatch(str(key)):
+            raise StudioError(f"{key!r} is not a mark, a colour or the note")
+        if data and ext not in VOICE_EXT:
+            raise StudioError("a recording is one of: " + ", ".join(VOICE_EXT))
+        if len(data) > VOICE_MAX:
+            raise StudioError(f"the recording is over {VOICE_MAX // (1024 * 1024)} MB")
+        folder = self.voice_dir(batch_id, cid)
+        for old in [folder / f"{key}.{e}" for e in VOICE_EXT] + [folder / f"{key}.voice.json"]:
+            old.unlink(missing_ok=True)
+        if not data:
+            return ""
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{key}.{ext}"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+        return path.name
+
+    def voice_words(self, batch_id: str, cid: str, key: str) -> dict:
+        """The words of one recording as they were last transcribed: {"text", "backend", "at"} or {"error", "at"}; {} for none."""
+        got = read_json(self.voice_dir(batch_id, cid) / f"{key}.voice.json", {}) if VOICE_KEY.fullmatch(str(key)) else {}
+        return got if isinstance(got, dict) else {}
+
+    def transcribe_voice(self, batch_id: str, cid: str, key: str) -> dict:
+        """Turn one recording into words and keep them beside it. The recording stays whatever happens here."""
+        from . import voice
+        path = self.voice_file(batch_id, cid, key)
+        if not path:
+            raise StudioError("there is no recording here")
+        side = path.with_name(f"{key}.voice.json")
+        try:
+            got = dict(voice.transcribe(path), at=iso_now())
+        except voice.VoiceError as err:
+            if path.is_file():
+                write_json(side, {"error": str(err), "at": iso_now()})
+            raise
+        if path.is_file():  # it may have been recorded again meanwhile
+            write_json(side, got)
+        return got
+
+    def _voice_view(self, batch_id: str, cid: str, key: str, kept: dict | None) -> dict | None:
+        """A spoken note as Claude reads it: where the recording is, and its words as they were transcribed."""
+        if not kept:
+            return None
+        path = self.voice_file(batch_id, cid, key)
+        text = kept.get("text") or self.voice_words(batch_id, cid, key).get("text") or ""
+        return {"file": str(path) if path else "", "seconds": kept.get("seconds") or 0, "text": text}
+
+    def voice_fill(self, batch: dict) -> int:
+        """Transcribe the spoken notes of a verdict that have no words yet (recorded where no transcription was set
+        up, or while it was down). Returns how many it did; a failure leaves the recording for Claude to name."""
+        from . import voice
+        verdict, done = batch.get("verdict") or batch.get("draft") or {}, 0
+        if not voice.ways():
+            return 0
+        for cid, entry in (verdict.get("candidates") or {}).items():
+            marks = entry.get("marks") or {}
+            keys = [("note", entry.get("voice"), entry.get("note"))]
+            keys += [(s["id"], s.get("voice"), s.get("note")) for s in marks.get("spans") or []]
+            keys += [(c, v, (marks.get("notes") or {}).get(c)) for c, v in (marks.get("voice") or {}).items()]
+            for key, kept, note in keys:
+                if not kept or kept.get("text") or note or self.voice_words(batch["id"], cid, key).get("text"):
+                    continue
+                try:
+                    if self.voice_file(batch["id"], cid, key):
+                        self.transcribe_voice(batch["id"], cid, key)
+                        done += 1
+                except StudioError:
+                    pass
+        return done
 
     def marks_view(self, batch_id: str, cid: str, marks: dict | None) -> dict | None:
         """The user's marks on a candidate as Claude reads them: the picture, then each colour's note and place."""
@@ -852,11 +981,14 @@ class Studio:
                 if s.get("box"):  # a part of the picture, and the pictures of it on the mark's middle and last frames
                     more = [(at, self.mark_picture(batch_id, cid, s["id"] + part)) for part, at in BOX_PARTS]
                     rows[-1].update(box=s["box"], box_pictures=[{"frame": at, "picture": str(p)} for at, p in more if p.exists()])
+                if s.get("voice"):
+                    rows[-1]["voice"] = self._voice_view(batch_id, cid, s["id"], s["voice"])
             return dict({k: marks[k] for k in ("file", "length", "fps", "size", "tempo") if k in marks},
                         on=marks["kind"], picture=str(sheet) if sheet.exists() else "", colours=[], spans=rows)
         picture = self.marks_picture(batch_id, cid)
         colours = [dict({"colour": c, "note": (marks.get("notes") or {}).get(c, ""), "where": (marks.get("where") or {}).get(c, "")},
-                        **({"moment": marks["moments"][c]} if c in (marks.get("moments") or {}) else {}))
+                        **({"moment": marks["moments"][c]} if c in (marks.get("moments") or {}) else {}),
+                        **({"voice": self._voice_view(batch_id, cid, c, marks["voice"][c])} if c in (marks.get("voice") or {}) else {}))
                    for c in MARK_COLOURS if c in (marks.get("notes") or {}) or c in (marks.get("where") or {})]
         return {"on": marks.get("kind"), "picture": str(picture) if picture.exists() else "", "colours": colours}
 
@@ -891,8 +1023,11 @@ class Studio:
                     raise StudioError(f"the edited text of {cid} is over {EDIT_MAX // 1000} KB")
                 edited = None
             marks = clean_marks(entry.get("marks"))
-            if call or score or note or edited is not None or marks:
+            voice = clean_voice(entry.get("voice"), "note")  # the candidate's own note, spoken
+            if call or score or note or edited is not None or marks or voice:
                 out_c[cid] = {"call": call, "score": score, "note": note}
+                if voice:
+                    out_c[cid]["voice"] = voice
                 if edited is not None:
                     out_c[cid]["edited"] = edited.replace("\r\n", "\n")
                 if marks:
@@ -958,8 +1093,9 @@ class Studio:
         if mode == "pick" and chosen > limit:
             return f"This batch takes {limit} winner{'s' if limit != 1 else ''}; {chosen} are marked."
         if action in ("another_round", "ship_and_iterate"):
-            said = verdict.get("note") or any(c.get("note") or c.get("call") in ("keep", "redo")
+            said = verdict.get("note") or any(c.get("note") or c.get("voice") or c.get("call") in ("keep", "redo")
                                               or any((c.get("marks") or {}).get("notes", {}).values())
+                                              or (c.get("marks") or {}).get("voice")
                                               or marks_say(c.get("marks"))
                                               for c in verdict["candidates"].values())
             if not said:
@@ -1240,6 +1376,8 @@ class Studio:
                    "files": [f["path"] for f in cand.get("files", [])]}
             if cand["id"] in edits:
                 row["edited"] = edits[cand["id"]]
+            if entry.get("voice"):
+                row["voice"] = self._voice_view(batch["id"], cand["id"], "note", entry["voice"])
             marks = self.marks_view(batch["id"], cand["id"], entry.get("marks"))
             if marks:
                 row["marks"] = marks
@@ -1269,6 +1407,10 @@ class Studio:
                          + (" " + BOX_SAY if any(s.get("box") for c in timed for s in ((verdict["candidates"].get(c) or {}).get("marks") or {}).get("spans") or []) else ""))
         marked = [c["id"] for c in batch["candidates"] if (verdict["candidates"].get(c["id"]) or {}).get("marks")]
         marked = [c for c in marked if c not in timed]
+        if '"voice"' in json.dumps(verdict["candidates"]):
+            steps.append("Some notes were spoken: the note is the user's words as transcribed, and as they then left them. "
+                         "Quote them as written. The recording is named with each (you cannot hear it); where a note has "
+                         "no words the transcription failed, so say that and name the recording rather than guess.")
         if marked:
             steps.append(f"The user marked parts of {', '.join(marked)} in colours, with a note for each colour. Before anything else, "
                          "open each marked picture (listed with the candidate; the marks are painted on it, with a legend) and read "
@@ -1313,6 +1455,16 @@ class Studio:
             "import": batch.get("import") or {}, "steps": steps,
         }
 
+    def _brief_voice(self, voice: dict | None, note: str, pad: str = "") -> list[str]:
+        """The lines that say a note was spoken: the recording, and the words as transcribed where the note differs."""
+        if not voice:
+            return []
+        there = f"`{Path(voice['file']).relative_to(self.home).as_posix()}`" if voice["file"] else "(the recording is not here)"
+        line = f"{pad}Spoken" + (f", {voice['seconds']:g} s" if voice["seconds"] else "") + f"; the recording: {there}"
+        if voice["text"] and voice["text"] != (note or "").strip():
+            return ["", line + ". As transcribed:", "", pad + "> " + voice["text"].replace("\n", "\n" + pad + "> ")]
+        return ["", line + ("" if voice["text"] or note else ". It has no transcript.")]
+
     def _brief_spans(self, marks: dict) -> list[str]:
         """The marks on a clip or a sound, as the next round's makers read them."""
         here = lambda p: f"`{Path(p).relative_to(self.home).as_posix()}`"  # noqa: E731
@@ -1332,6 +1484,7 @@ class Studio:
         for m in marks["spans"]:
             said = "> " + m["note"].replace("\n", "\n> ") if m["note"] else "(no note for this mark)"
             lines += [f"- **{span_head(m, marks['on'])}**" + (f" ({m['where']})" if m["where"] else "") + ":", "", "  " + said.replace("\n", "\n  ")]
+            lines += self._brief_voice(m.get("voice"), m["note"], "  ")
             if m["picture"]:
                 lines += ["", f"  Its own picture: {here(m['picture'])}"]
             if m.get("box"):
@@ -1345,6 +1498,7 @@ class Studio:
         verdict = batch.get("verdict")
         if not verdict:
             raise StudioError(f"batch {batch_id} has no submitted verdict yet")
+        self.voice_fill(batch)
         lines = [f"# Next round brief: {batch.get('title', batch_id)}", "",
                  f"From batch `{batch_id}` (round {batch.get('round', 1)}), judged {verdict.get('submitted', '')}.",
                  "The user's words below are quoted exactly. Do not paraphrase them into the prompt; act on them.", ""]
@@ -1370,6 +1524,7 @@ class Studio:
                 lines.append(f"### {cand['id']}: {cand.get('title', '')}{score}")
                 if entry.get("note"):
                     lines += ["", "> " + entry["note"].replace("\n", "\n> ")]
+                lines += self._brief_voice(self._voice_view(batch_id, cand["id"], "note", entry.get("voice")), entry.get("note", ""))
                 marks = self.marks_view(batch_id, cand["id"], entry.get("marks"))
                 if marks and "spans" in marks:
                     lines += ["", *self._brief_spans(marks)]
@@ -1381,6 +1536,7 @@ class Studio:
                     for m in marks["colours"]:
                         said = "> " + m["note"].replace("\n", "\n> ") if m["note"] else "(no note for this colour)"
                         lines += [f"- **{m['colour']}**" + (f" ({m['where']})" if m["where"] else "") + ":", "", "  " + said.replace("\n", "\n  ")]
+                        lines += self._brief_voice(m.get("voice"), m["note"], "  ")
                 if cand["id"] in edits:
                     lines += ["", "The user edited this text on the card. Their version, which the next round starts from: "
                                   f"`{edits[cand['id']]}`"]

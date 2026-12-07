@@ -10,6 +10,7 @@ Exit code 0 means every step held.
 from __future__ import annotations
 
 import json
+import re
 import math
 import shutil
 import os
@@ -1902,11 +1903,11 @@ def main() -> int:
 
         status, rows = ask("GET", "/api/hub")
         first, second = ask("GET", "/self-test/api/state")[1], ask("GET", "/lone/api/state")[1]
-        page, missing = ask("GET", "/lone/")[1], ask("GET", "/nowhere/")[0]
+        page, missing, deeper = ask("GET", "/lone/")[1], ask("GET", "/nowhere/")[0], ask("GET", "/nowhere/api/state")[0]
         status_note, made = ask("POST", "/lone/api/note", {"text": "typed on the phone"})
         check(sorted(r["url"] for r in rows["studios"]) == ["lone/", "self-test/"] and rows["served"]
               and first["project"] == "Self-test" and second["project"] == "Lone" and second["hub"] == "../"
-              and b"app.js" in page and missing == 404 and status_note == 200 and lone.note(made["note"]["id"])["text"] == "typed on the phone",
+              and b"app.js" in page and missing == 302 and deeper == 404 and status_note == 200 and lone.note(made["note"]["id"])["text"] == "typed on the phone",
               "one address serves a menu and each Studio under its name, one after another on the same connection")
         conn.close()
         menu.shutdown()
@@ -2474,6 +2475,326 @@ def main() -> int:
         check("ntfy      (none)" in out.getvalue() and push.settings()["ntfy"] == "", "`studio.py notify set` changes where pushes go, and `notify` shows it")
         push.OPENER = urllib.request.urlopen
         (tmp / "studio.local.toml").unlink()
+
+        # ---------------------------------------------------------------- spoken notes (voice.py, voice.js)
+        from studiolib import voice
+        from studiolib.store import clean_voice
+        WEBA, M4A = b"\x1a\x45\xdf\xa3" + b"\0webm-opus" * 40, b"\0\0\0\x1cftypM4A " + b"\0aac" * 60  # what a browser hands over; nothing here reads inside them
+        check(clean_voice({"file": "m2.weba", "seconds": 4.23, "text": " Lift the hook here. ", "blob": 1}, "m2") == {"file": "m2.weba", "seconds": 4.2, "text": "Lift the hook here."}
+              and clean_voice({"file": "m2.weba"}, "m3") is None and clean_voice({"file": "../m2.weba"}, "m2") is None
+              and clean_voice({"file": "m2.exe"}, "m2") is None and clean_voice({"file": "note.m4a", "seconds": -1}, "note") == {"file": "note.m4a"},
+              "a spoken note is kept as its recording's name, its length and its words, and only under the mark it is on")
+        timed = clean_marks({"kind": "video", "file": "cut.mp4", "length": 4, "spans": [
+            {"id": "m1", "t0": 1.5, "note": "Lift the hook here.", "voice": {"file": "m1.m4a", "seconds": 3.1, "text": "Lift the hook here."}},
+            {"id": "m2", "t0": 2, "voice": {"file": "m1.m4a"}}]})
+        inked = clean_marks({"kind": "image", "notes": {}, "where": {}, "strokes": [], "voice": {"blue": {"file": "blue.weba", "seconds": 2}, "pink": {"file": "pink.weba"}}})
+        check(timed["spans"][0]["voice"] == {"file": "m1.m4a", "seconds": 3.1, "text": "Lift the hook here."} and "voice" not in timed["spans"][1]
+              and inked and inked["voice"] == {"blue": {"file": "blue.weba", "seconds": 2.0}} and inked["notes"] == {"blue": ""},
+              "marks keep a spoken note on a moment and on a colour, also on a colour with no paint, and drop one named for another mark")
+
+        vs = Studio.init(tmp / "voice-studio", "Voice-test", str(tmp / "nowhere"))
+        vcut = vs.new_batch("vcut", title="The cut", kind="video", mode="rate", ask="Approve the cut?", look_at=["The wipe"])
+        vs.add_candidate(vcut["id"], [clips / "clip_bars.mp4"], title="Bars", made_with={"tool": "selftest"})
+        vs.publish(vcut["id"])
+        vpic = vs.new_batch("vpic", title="The wall", kind="texture", mode="rate", ask="Approve?", look_at=["The rust"])
+        vs.add_candidate(vpic["id"], [src / "tex.png"], title="Wall", made_with={"tool": "selftest"})
+        vs.publish(vpic["id"])
+        vd = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        vd.RequestHandlerClass = server.make_handler(vs.home, {f"127.0.0.1:{vd.server_address[1]}"}, quiet=True)
+        threading.Thread(target=vd.serve_forever, daemon=True).start()
+        vbase = f"http://127.0.0.1:{vd.server_address[1]}/"
+
+        def raw(method, url, data=b"", headers=None):
+            req = urllib.request.Request(url, data=data, method=method, headers=dict({"X-Studio-File": "1"}, **(headers or {})))
+            try:
+                with urllib.request.urlopen(req, timeout=10) as res:
+                    return res.status, res.read(), res.headers
+            except urllib.error.HTTPError as err:
+                return err.code, err.read(), err.headers
+
+        heard = []
+
+        def hear(path, cfg):
+            heard.append(Path(path).name)
+            if b"aac" in Path(path).read_bytes():
+                raise voice.VoiceError("the model fell over")
+            return "  Lift the hook here, it lands late.  "
+        voice.LOCAL = hear
+        (tmp / "studio.local.toml").write_text('[voice]\nbackend = "local"\n', encoding="utf-8")
+        check(http("GET", vbase + "api/voice")[1] == {"ok": True, "backend": "local"}, "the page is told whether spoken notes can be turned into words here")
+        up = f"{vbase}api/batch/{vcut['id']}/voice/a/"
+        s1, got, _ = raw("PUT", up + "m1?ext=weba", WEBA)
+        kept = vs.batch_dir(vcut["id"]) / "marks" / "a" / "m1.weba"
+        s2, part, head = raw("GET", f"{vbase}files/{vcut['id']}/marks/a/m1.weba", None, {"Range": "bytes=4-13"})
+        check(s1 == 200 and json.loads(got) == {"ok": True, "file": "m1.weba"} and kept.read_bytes() == WEBA and not heard
+              and s2 == 206 and part == WEBA[4:14] and head["Content-Type"] == "audio/webm" and head["Content-Range"] == f"bytes 4-13/{len(WEBA)}",
+              "a recording is kept at once beside the batch's marks, before any words, and plays back in parts as a phone asks for it")
+        check(raw("PUT", up + "m1?ext=exe", b"MZ")[0] == 400 and raw("PUT", up + "../x?ext=weba", WEBA)[0] in (400, 404) and raw("PUT", up + "m9x?ext=weba", WEBA)[0] == 400
+              and raw("PUT", f"{vbase}api/batch/{vcut['id']}/voice/zz/m1?ext=weba", WEBA)[0] == 400 and kept.read_bytes() == WEBA
+              and raw("PUT", up + "m1?ext=weba", b"x", {"Content-Length": str(40 * 1024 * 1024)})[0] == 400,
+              "a recording that is no sound file, on no mark, on no candidate or too large is refused")
+        s3, words = http("POST", up + "m1", {})
+        side = json.loads(kept.with_name("m1.voice.json").read_text(encoding="utf-8"))
+        check(s3 == 200 and words["text"] == "Lift the hook here, it lands late." and words["backend"] == "local" and side["text"] == words["text"] and heard == ["m1.weba"],
+              "the words of a kept recording are had after, trimmed, and kept beside it")
+        raw("PUT", up + "m2?ext=m4a", M4A)
+        s4, failed = http("POST", up + "m2", {})
+        aac = kept.with_name("m2.m4a")
+        s5, _, head = raw("GET", f"{vbase}files/{vcut['id']}/marks/a/m2.m4a", None)
+        check(s4 == 502 and failed["error"] == "the model fell over" and aac.read_bytes() == M4A and "error" in json.loads(kept.with_name("m2.voice.json").read_text(encoding="utf-8"))
+              and s5 == 200 and head["Content-Type"] == "audio/mp4",
+              "when the words cannot be had the page is told why in a few words, and the recording stays (an iPhone's is served as audio/mp4)")
+        raw("PUT", up + "m2?ext=weba", WEBA)
+        check(not aac.exists() and not kept.with_name("m2.voice.json").exists() and kept.with_name("m2.weba").exists() and http("POST", up + "m2", {})[0] == 200,
+              "recording again replaces the recording and its words, and Retry then has them")
+        s6, loose, _ = raw("PUT", vbase + "api/voice?ext=weba", WEBA)
+        check(s6 == 200 and json.loads(loose)["text"] == "Lift the hook here, it lands late." and not list((vs.home / "live" / "voice").glob("*"))
+              and raw("PUT", vbase + "api/voice?ext=txt", b"hello")[0] == 400,
+              "a recording made while marking in the Library gets its words and is kept nowhere")
+
+        # the verdict: the note holds the words as the user left them, the recording is named beside it
+        raw("PUT", up + "note?ext=weba", WEBA)
+        raw("PUT", up + "m7?ext=weba", WEBA)  # a mark that was deleted since: its recording goes at the next save
+        old = time.time() - 600
+        os.utime(kept.with_name("m7.weba"), (old, old))
+        said = {"action": "another_round", "candidates": {"a": {"call": "redo", "note": "Too slow overall.", "voice": {"file": "note.weba", "seconds": 2.0, "text": "Too slow overall"},
+                "marks": {"kind": "video", "file": "clip_bars.mp4", "length": 4.0, "fps": 30, "size": [640, 360], "spans": [
+                    {"id": "m1", "t0": 1.5, "t1": 1.5, "note": "Lift the hook here. It lands late!", "where": "at 1.50 s (frame 45 of 120, 30 fps)", "voice": {"file": "m1.weba", "seconds": 4.2, "text": "Lift the hook here, it lands late."}},
+                    {"id": "m2", "t0": 2.0, "t1": 3.0, "tag": "cut", "voice": {"file": "m2.weba", "seconds": 1.5}}]}}}}
+        vs.save_draft(vcut["id"], said)
+        fresh = kept.with_name("m9.weba"); fresh.write_bytes(WEBA)  # just recorded: the draft that names it is still on its way
+        vs.save_draft(vcut["id"], said)
+        check(kept.exists() and kept.with_name("note.weba").exists() and kept.with_name("m2.weba").exists() and not kept.with_name("m7.weba").exists() and fresh.exists(),
+              "saving the verdict throws away the recording of a mark that is gone, and never one just made")
+        fresh.unlink()
+        kept.with_name("m2.voice.json").unlink()  # as when it was recorded where nothing could transcribe it
+        vs.submit(vcut["id"], said)
+        item = next(i for i in vs.todo() if i["batch"] == vcut["id"])
+        row = item["redo"][0]
+        check(row["voice"] == {"file": str(kept.with_name("note.weba")), "seconds": 2.0, "text": "Too slow overall"}
+              and row["marks"]["spans"][0]["voice"] == {"file": str(kept), "seconds": 4.2, "text": "Lift the hook here, it lands late."}
+              and row["marks"]["spans"][0]["note"] == "Lift the hook here. It lands late!" and any("spoken" in step for step in item["steps"]),
+              "a verdict hands Claude each spoken note: the user's words as they left them, the words as transcribed, and where the recording is")
+        heard.clear()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            studio_cli.main(["--home", str(vs.home), "todo"])
+        listed = out.getvalue()
+        check('"Lift the hook here. It lands late!"' in listed and f"spoken, 4.2 s; the recording: {kept}" in listed
+              and 'as transcribed: "Lift the hook here, it lands late."' in listed and "at 1.50 s (frame 45 of 120, 30 fps)" in listed
+              and heard == ["m2.weba"] and f"spoken, 1.5 s; the recording: {kept.with_name('m2.weba')}" in listed
+              and 'as transcribed: "Lift the hook here, it lands late."' in listed.split("m2.weba")[1],
+              "`studio.py todo` quotes a spoken note word for word with its moment, names the recording, and transcribes one that had no words yet")
+        brief = (vs.batch_dir(vcut["id"]) / "next-round-brief.md").read_text(encoding="utf-8")
+        check("> Lift the hook here. It lands late!" in brief and f"Spoken, 4.2 s; the recording: `batches/{vcut['id']}/marks/a/m1.weba`. As transcribed:" in brief
+              and "> Too slow overall." in brief and f"`batches/{vcut['id']}/marks/a/note.weba`" in brief,
+              "the next round's brief quotes it the same way, with the recording's path in the home")
+        only = {"action": "another_round", "candidates": {"a": {"marks": {"kind": "image", "notes": {}, "where": {}, "strokes": [], "voice": {"red": {"file": "red.weba", "seconds": 3}}}}}}
+        raw("PUT", f"{vbase}api/batch/{vpic['id']}/voice/a/red?ext=weba", WEBA)
+        check(Studio.verdict_problem(vs.load_batch(vpic["id"]), vs._clean_verdict(vs.load_batch(vpic["id"]), only, strict=False)) == "",
+              "a spoken note is a direction for another round, also before it has words")
+        vs.save_draft(vpic["id"], only)
+        s7, _, _ = raw("PUT", f"{vbase}api/batch/{vpic['id']}/voice/a/red", b"")
+        check(s7 == 200 and not (vs.batch_dir(vpic["id"]) / "marks" / "a" / "red.weba").exists(), "Delete takes the recording away")
+
+        # the other way to the words: a transcription service over http (the server's plain Python), tried before this machine's own
+        sent = []
+
+        class Said:
+            status = 200
+
+            def __init__(self, body):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return self.body
+
+            def getcode(self):
+                return self.status
+
+            def close(self):
+                pass
+
+        def service(req, timeout=None):
+            sent.append({"url": req.full_url, "type": req.get_header("Content-type") or "", "body": req.data or b""})
+            if "down.test" in req.full_url:
+                raise urllib.error.URLError("no route")
+            return Said(json.dumps({"text": " From the service. ", "model": "small"}).encode())
+        voice.OPENER = service
+        (tmp / "studio.local.toml").write_text('[voice]\nurl = "http://speech.test:9881/"\nlanguage = "en"\n', encoding="utf-8")
+        via = voice.transcribe(kept)
+        post = sent[-1]
+        check(via == {"text": "From the service.", "backend": "http"} and post["url"] == "http://speech.test:9881/api/transcribe"
+              and post["type"].startswith("multipart/form-data; boundary=") and WEBA in post["body"] and b'name="file"; filename="m1.weba"' in post["body"]
+              and b"Content-Type: audio/webm" in post["body"] and b'name="language"\r\n\r\nen' in post["body"] and voice.ways() == ["http", "local"],
+              "with a transcription service set, the recording is posted to it as a file with the standard library alone")
+        (tmp / "studio.local.toml").write_text('[voice]\nurl = "http://down.test:9881"\n', encoding="utf-8")
+        check(voice.transcribe(kept)["backend"] == "local", "when the service does not answer, this machine's own transcription is tried")
+        voice.LOCAL = None
+        real = voice.has_local()
+        (tmp / "studio.local.toml").write_text('[voice]\nbackend = "http"\nurl = "http://down.test:9881"\n', encoding="utf-8")
+        try:
+            voice.transcribe(kept); told = ""
+        except voice.VoiceError as err:
+            told = str(err)
+        (tmp / "studio.local.toml").write_text('[voice]\nbackend = "off"\n', encoding="utf-8")
+        check("did not answer" in told and voice.ways() == [] and http("GET", vbase + "api/voice")[1] == {"ok": False, "backend": ""}
+              and http("POST", up + "m1", {})[0] == 502 and kept.exists(),
+              "with no way to the words the page is told so, and a recording is still kept")
+        voice.OPENER = urllib.request.urlopen
+        (tmp / "studio.local.toml").unlink()
+        tool_dir = Path(server.__file__).resolve().parent
+        imports = {m for f in tool_dir.glob("*.py") for m in re.findall(r"^\s*(?:from\s+([A-Za-z_]\w*)[\w.]*\s+import\s|import\s+([A-Za-z_]\w*)\s*(?:$|,|#| as ))", f.read_text(encoding="utf-8"), re.M) for m in m if m}
+        check("faster_whisper" in (tool_dir / "voice.py").read_text(encoding="utf-8") and imports - set(sys.stdlib_module_names) - {"faster_whisper", "studiolib"} == set()
+              and "    from faster_whisper import" in (tool_dir / "voice.py").read_text(encoding="utf-8"),
+              "the tool still needs the standard library alone: faster-whisper is looked for only when it is asked to transcribe" + ("" if real else " (it is not installed here)"))
+
+        # a recording made on the phone reaches the PC as it is, with the words in the draft
+        vfar = Studio(far_copy)
+        far_d = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        far_d.RequestHandlerClass = server.make_handler(vfar.home, {f"127.0.0.1:{far_d.server_address[1]}"}, quiet=True)
+        threading.Thread(target=far_d.serve_forever, daemon=True).start()
+        fbase = f"http://127.0.0.1:{far_d.server_address[1]}/"
+        raw("PUT", f"{fbase}api/batch/{gate['id']}/voice/a/blue?ext=m4a", M4A)
+        http("POST", f"{fbase}api/batch/{gate['id']}/submit", {"action": "another_round", "candidates": {"a": {"call": "redo", "marks": {
+            "kind": "image", "notes": {"blue": "The hinge is wrong."}, "where": {"blue": "in the upper left"}, "strokes": [],
+            "voice": {"blue": {"file": "blue.m4a", "seconds": 2.5, "text": "The hinge is wrong."}}}}}})
+        far_d.shutdown(); far_d.server_close()
+        sync.step(Studio(far_copy), "always")
+        sync.step(pc_side, "always")
+        on_pc = pc_side.batch_dir(gate["id"]) / "marks" / "a" / "blue.m4a"
+        check(on_pc.is_file() and on_pc.read_bytes() == M4A
+              and pc_side.load_batch(gate["id"])["verdict"]["candidates"]["a"]["marks"]["voice"]["blue"] == {"file": "blue.m4a", "seconds": 2.5, "text": "The hinge is wrong."},
+              "a note spoken on the phone's copy reaches the PC through the sync: the recording byte for byte, the words in the verdict")
+
+        # ---------------------------------------------------------------- the app on a phone's home screen, and the place it opens at
+        web = Path(server.__file__).resolve().parent.parent / "web"
+        two = server.studios_by_name([vs.home, ph.home])
+        app_srv = ThreadingHTTPServer(("127.0.0.1", 0), None)
+        app_srv.RequestHandlerClass = server.menu_handler(two, {f"127.0.0.1:{app_srv.server_address[1]}"})
+        threading.Thread(target=app_srv.serve_forever, daemon=True).start()
+        abase = f"http://127.0.0.1:{app_srv.server_address[1]}/"
+
+        def fetch(url):
+            with urllib.request.urlopen(url, timeout=5) as res:
+                return res.status, res.read(), res.headers, res.geturl()
+        _, m_hub, h_hub, _ = fetch(abase + "web/manifest.json")
+        _, m_proj, h_proj, _ = fetch(abase + "voice-test/web/manifest.json")
+        _, m_one, _, _ = fetch(vbase + "web/manifest.json")
+        m_hub, m_proj, m_one = json.loads(m_hub), json.loads(m_proj), json.loads(m_one)
+        at = lambda page, m, key: urllib.parse.urljoin(urllib.parse.urljoin(page, "web/manifest.json"), m[key])  # noqa: E731 - as a browser resolves it
+        check(at(abase, m_hub, "start_url") == at(abase + "voice-test/", m_proj, "start_url") == abase
+              and at(abase, m_hub, "scope") == at(abase + "voice-test/", m_proj, "scope") == abase and "id" not in m_proj
+              and m_proj["display"] == "standalone" and m_proj["name"] == "NocStudio" and at(vbase, m_one, "scope") == vbase
+              and h_hub["Content-Type"] == h_proj["Content-Type"] == "application/manifest+json"
+              and json.loads((web / "manifest.json").read_text(encoding="utf-8")) == m_hub,
+              "added to a home screen from the menu or from any project, the app is the same one: it opens at the menu and covers every project")
+        sizes = {}
+        for icon in m_proj["icons"] + [{"src": "apple-touch-icon.png", "sizes": "180x180", "purpose": "apple"}]:
+            _, png, head, _ = fetch(abase + "voice-test/web/" + icon["src"])
+            sizes[icon["purpose"] + " " + icon["sizes"]] = png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack(">II", png[16:24]) == tuple(int(x) for x in icon["sizes"].split("x")) and head["Content-Type"] == "image/png"
+        check(sizes == {"any 192x192": True, "any 512x512": True, "maskable 512x512": True, "apple 180x180": True},
+              "its icons are there at the sizes they say: 192 and 512, one that can be masked, and the one an iPhone takes")
+        pages = {name: (web / name).read_text(encoding="utf-8") for name in ("index.html", "hub.html", "app.js", "sw.js", "push.js", "voice.js")}
+        check(all('rel="apple-touch-icon" href="web/apple-touch-icon.png"' in pages[n] and 'rel="manifest" href="web/manifest.json"' in pages[n]
+                  and "viewport-fit=cover" in pages[n] and 'name="apple-mobile-web-app-capable" content="yes"' in pages[n] for n in ("index.html", "hub.html"))
+              and '<script src="web/voice.js"></script>' in pages["index.html"] and "env(safe-area-inset-top" in (web / "style.css").read_text(encoding="utf-8"),
+              "both pages name the manifest and the iPhone's icon, run under the clock with room left for it, and the Studio loads the recorder")
+        _, worker, w_head, _ = fetch(abase + "web/sw.js")
+        check(w_head["Service-Worker-Allowed"] == "../" and w_head["Content-Type"].startswith("text/javascript") and b"notificationclick" in worker
+              and "register(P.root + 'web/sw.js', { scope: P.root })" in pages["push.js"] and "root: S.state.hub === '../' ? '../' : './'" in pages["app.js"]
+              and "setup({ root: './' })" in pages["hub.html"],
+              "the worker is served for the whole app, and the menu and every project register that one worker, so Push turned on once covers them all")
+        s8, _, _, landed = fetch(abase + "gone-studio/#b.x")
+        check(s8 == 200 and landed == abase + "?hub=1", "a kept place in a Studio that is no longer served opens the menu, which stays")
+        app_srv.shutdown(); app_srv.server_close()
+        vd.shutdown(); vd.server_close()
+        check("hubLink(st.hub)" in pages["app.js"] and pages["app.js"].count("hubLink(st.hub)") == 2 and "+ 'hub=1'" in pages["app.js"]
+              and "keepPlace();" in pages["app.js"] and "nocstudio.return" in pages["app.js"] and "go('inbox')" in pages["app.js"],
+              "the Studio keeps its place as the user moves, asks for the menu by name, and falls back to the inbox when the kept batch is gone")
+        msgs_at = push.message("Voice-test", [{"key": "batch:" + vcut["id"], "title": "The cut", "what": "To judge", "to": "#b." + vcut["id"]}], "https://apps.example.test/nocstudio/voice-test/")
+        rel_at = push.message("Voice-test", [{"key": "batch:" + vcut["id"], "title": "The cut", "what": "To judge", "to": "#b." + vcut["id"]}], "voice-test/")
+        check(msgs_at["url"] == f"https://apps.example.test/nocstudio/voice-test/#b.{vcut['id']}" and msgs_at["batch_id"] == vcut["id"]
+              and rel_at["url"] == f"voice-test/#b.{vcut['id']}" and server.needs(vs.home) and all(n["to"].startswith(("#b.", "#ask.", "#note.")) for n in server.needs(vs.home)),
+              "a push for a new batch carries the address of that batch in its own Studio, also before the page has said where it is")
+
+        node = shutil.which("node")
+        if not node:
+            print("  skip  node is not installed here: the worker's and the menu's own behaviour is not run")
+        else:
+            hub_script = re.search(r"<script>\n(// The app started with no place named.*?)</script>", pages["hub.html"], re.S).group(1)
+            (tmp / "behave.js").write_text(r"""
+const vm = require('vm'), fs = require('fs');
+const out = {};
+// ---- the worker: a tap on a notification
+async function tap(wins, url) {
+  const handlers = {}, did = [];
+  const win = (w) => Object.assign({ focused: false, visibilityState: 'hidden',
+    focus: async function () { did.push('focus ' + this.url); return this; },
+    navigate: async function (to) { if (!this.controlled) throw new Error('not mine'); did.push('navigate ' + to); return this; },
+    postMessage: function (m) { did.push('message ' + m.url); } }, w);
+  const self = { addEventListener: (n, fn) => { handlers[n] = fn; }, skipWaiting() {}, registration: { scope: 'https://x.test/nocstudio/', showNotification: async () => {} },
+    clients: { claim: async () => {}, matchAll: async () => wins.map(win), openWindow: async (to) => { did.push('open ' + to); } } };
+  vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), { self, URL });
+  let wait = null;
+  handlers.notificationclick({ notification: { close() {}, data: { url } }, waitUntil: (p) => { wait = p; } });
+  await wait;
+  return did;
+}
+// ---- the menu: where a start goes
+function start(o) {
+  const did = [], mem = (init) => { const m = Object.assign({}, init); return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); }, removeItem: (k) => { delete m[k]; }, all: m }; };
+  const local = mem(o.place ? { 'nocstudio.place': JSON.stringify(o.place) } : {}), session = mem(o.started ? { 'nocstudio.started': '1' } : {});
+  const location = { pathname: '/nocstudio/', search: o.search || '', hash: o.hash || '', replace: (to) => did.push('go ' + to) };
+  vm.runInNewContext(process.argv[3], { location, localStorage: local, sessionStorage: session, URLSearchParams, history: { replaceState: (a, b, to) => did.push('url ' + to) }, JSON, Date });
+  return { did, place: JSON.parse(local.all['nocstudio.place'] || 'null'), back: JSON.parse(session.all['nocstudio.return'] || 'null') };
+}
+(async () => {
+  const card = 'https://x.test/nocstudio/alpha/#b.2026-12-07-gate-r1';
+  out.cold = await tap([], card);
+  out.menu = await tap([{ url: 'https://x.test/nocstudio/', controlled: true, focused: true }], card);
+  out.same = await tap([{ url: 'https://x.test/nocstudio/alpha/#inbox', controlled: true }], card);
+  out.other = await tap([{ url: 'https://x.test/nocstudio/beta/#overview', controlled: false }], card);
+  out.both = await tap([{ url: 'https://x.test/nocstudio/beta/', controlled: true, focused: true }, { url: 'https://x.test/nocstudio/alpha/', controlled: true }], card);
+  out.outside = await tap([{ url: 'https://x.test/portal/', controlled: false }], card);
+  const kept = { path: '/nocstudio/alpha/', hash: '#b.2026-12-07-gate-r1', over: 'a', at: 1 };
+  out.bare = start({ place: kept });
+  out.asked = start({ place: kept, search: '?hub=1' });
+  out.again = start({ place: kept, started: true });
+  out.named = start({ place: kept, hash: '#x' });
+  out.none = start({});
+  out.away = start({ place: { path: '/elsewhere/alpha/', hash: '#inbox' } });
+  out.deep = start({ place: { path: '/nocstudio/alpha/web/x/', hash: '#inbox' } });
+  out.script = start({ place: { path: '/nocstudio/alpha/', hash: '#"><script>' } });
+  console.log(JSON.stringify(out));
+})();
+""", encoding="utf-8")
+            ran = subprocess.run([node, str(tmp / "behave.js"), str(web / "sw.js"), hub_script], capture_output=True, text=True, timeout=60)
+            b = json.loads(ran.stdout) if ran.returncode == 0 and ran.stdout.strip() else {}
+            card = "https://x.test/nocstudio/alpha/#b.2026-12-07-gate-r1"
+            if not b:
+                print(ran.stderr[-600:])
+            check(b.get("cold") == ["open " + card] and b.get("outside") == ["open " + card],
+                  "a tap on a notification with the app closed opens it at that batch, and a window that is not the app's is left alone")
+            check(b.get("menu") == ["focus https://x.test/nocstudio/", "navigate " + card]
+                  and b.get("other") == ["focus https://x.test/nocstudio/beta/#overview", "message " + card],
+                  "with the app open at the menu or in another project, that window comes forward and goes to the batch")
+            check(b.get("same") == ["focus https://x.test/nocstudio/alpha/#inbox", "message " + card] and b.get("both") == ["focus https://x.test/nocstudio/alpha/", "message " + card],
+                  "with that Studio's own page open, it moves to the batch without loading again, also when another page is in front")
+            kept_place = {"path": "/nocstudio/alpha/", "hash": "#b.2026-12-07-gate-r1", "over": "a", "at": 1}
+            check(b and b["bare"]["did"] == ["go /nocstudio/alpha/#b.2026-12-07-gate-r1"] and b["bare"]["back"] == kept_place and b["bare"]["place"] == kept_place,
+                  "the app started bare goes straight back to the kept Studio, page and closer look")
+            check(b and b["asked"]["did"] == ["url /nocstudio/"] and b["asked"]["place"]["path"] == "/nocstudio/" and b["asked"]["back"] is None
+                  and b["again"]["did"] == [] and b["named"]["did"] == [] and b["none"]["did"] == [] and b["none"]["place"]["path"] == "/nocstudio/",
+                  "the menu asked for by name stays, and becomes the kept place; so does one come back to in the same visit")
+            check(b and b["away"]["did"] == [] and b["deep"]["did"] == [] and b["script"]["did"] == [],
+                  "a kept place that is not a Studio under this menu, or carries anything but a page's name, is not followed")
     print("\nAll good." if not FAILED else f"\n{len(FAILED)} step(s) failed.")
     return 1 if FAILED else 0
 

@@ -4,11 +4,30 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>NocStudio</title>
+<script>
+// The app started with no place named: back to where the user was (the Studio, its page, the closer look), kept by
+// app.js. Once a visit, and never when the menu was asked for (?hub=1) or a place is named: then the menu is the place.
+(() => { try {
+  const here = location.pathname, asked = new URLSearchParams(location.search).has('hub');
+  const first = !sessionStorage.getItem('nocstudio.started');
+  sessionStorage.setItem('nocstudio.started', '1');
+  const p = JSON.parse(localStorage.getItem('nocstudio.place') || 'null');
+  if (first && !asked && !location.hash && p && typeof p.path === 'string' && p.path.startsWith(here) && /^[^/]+\/$/.test(p.path.slice(here.length)) && /^(#[\w.\-/:]+)?$/.test(p.hash || '')) {
+    sessionStorage.setItem('nocstudio.return', JSON.stringify(p));
+    location.replace(p.path + (p.hash || ''));
+    return;
+  }
+  localStorage.setItem('nocstudio.place', JSON.stringify({ path: here, hash: '', over: '', at: Date.now() }));
+  if (asked) history.replaceState(null, '', here + location.hash);
+} catch (e) { /* no storage: the menu */ } })();
+</script>
 <script>try { if (localStorage.getItem('studio.theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch (e) {}</script>
 <link rel="icon" href="web/studio.ico?v=2"><!-- raise v when the icon changes: a browser keeps the one it saw first for an address -->
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><!-- on a phone the page runs up behind the clock -->
-<link rel="apple-touch-icon" href="web/icon-256.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="NocStudio">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png">
 <link rel="manifest" href="web/manifest.json">
 <link rel="stylesheet" href="web/style.css">
 <style>

@@ -172,6 +172,10 @@
     putFile: async () => { throw new Error('This is a sample page: notes are not kept here'); },
     putMarks: async () => {},
     putMark: async () => {},
+    putVoice: async () => { throw new Error('This is a sample page: recordings are not kept here'); },
+    voiceWords: async () => { throw new Error('This is a sample page'); },
+    voiceText: async () => { throw new Error('This is a sample page'); },
+    voiceReady: async () => ({ ok: false }),
     editText: async () => { throw new Error('This is a sample page: edits are not kept here'); },
     note: async () => { throw new Error('This is a sample page: notes are not kept here'); },
     src: (url) => STATIC.files[url] || '',
@@ -215,6 +219,21 @@
       if (!res.ok) throw new Error(data.error || ('The studio answered ' + res.status));
       return data;
     },
+    // a spoken note: the recording kept beside the batch's marks (nothing sent takes it away), then its words
+    putVoice: async (id, cid, key, ext, blob) => {
+      const res = await fetch(rel('/api/batch/' + encodeURIComponent(id) + '/voice/' + encodeURIComponent(cid) + '/' + encodeURIComponent(key) + '?ext=' + encodeURIComponent(ext || '')), { method: 'PUT', headers: { 'X-Studio-File': '1' }, body: blob || new Blob([]) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('The studio answered ' + res.status));
+      return data;
+    },
+    voiceWords: (id, cid, key) => call('POST', '/api/batch/' + encodeURIComponent(id) + '/voice/' + encodeURIComponent(cid) + '/' + encodeURIComponent(key), {}),
+    voiceText: async (blob, ext) => { // the words of a recording the Studio does not keep
+      const res = await fetch(rel('/api/voice?ext=' + encodeURIComponent(ext)), { method: 'PUT', headers: { 'X-Studio-File': '1' }, body: blob });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ('The studio answered ' + res.status));
+      return data;
+    },
+    voiceReady: () => call('GET', '/api/voice'),
     note: (id, action, extra) => call('POST', '/api/note/' + encodeURIComponent(id), Object.assign({ action }, extra || {})),
     editText: (slot, file, text) => call('POST', '/api/slot/' + encodeURIComponent(slot) + '/text', { file, text }),
     src: (url) => url,
@@ -307,7 +326,31 @@
     new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) { grow(n); growAll(n); } }).observe(document.documentElement, { childList: true, subtree: true });
   }
   function cleanup() { for (const fn of S.cleanup.splice(0)) { try { fn(); } catch (e) { /* already gone */ } } }
-  function route() { return (location.hash || '#overview').slice(1) || 'overview'; }
+  function route() { const r = (location.hash || '#overview').slice(1) || 'overview'; return r.startsWith('batch/') ? 'b.' + r.slice(6) : r; }  // #batch/<id> is #b.<id>
+  // The place the user is at (this Studio, the page, the candidate in the closer look), kept in this browser so the app
+  // opens there the next time it is started with no place named. A link that names a place (a notification) is never
+  // overridden: only the menu, and this page opened bare, go to the kept place
+  const PLACE = 'nocstudio.place';
+  function keepPlace() {
+    if (STATIC) return;
+    const r = route();
+    try {
+      localStorage.setItem(PLACE, JSON.stringify({ path: location.pathname, hash: '#' + r, over: S.over && S.over.ids.length === 1 && r.startsWith('b.') ? S.over.ids[0] : '', at: Date.now() }));
+      sessionStorage.setItem('nocstudio.started', '1');
+    } catch (e) { /* no storage: nothing is kept */ }
+  }
+  let BACK = null;  // set when this start is a return to the kept place: { over }, used once by the first page drawn
+  if (!STATIC) {
+    try {
+      let came = JSON.parse(sessionStorage.getItem('nocstudio.return') || 'null');  // the menu sent us here
+      sessionStorage.removeItem('nocstudio.return');
+      const first = !sessionStorage.getItem('nocstudio.started'), kept = JSON.parse(localStorage.getItem(PLACE) || 'null');
+      if (!came && first && !location.hash && kept && kept.path === location.pathname && /^#[\w.\-/:]+$/.test(kept.hash || '')) {
+        history.replaceState(null, '', kept.hash); came = kept;  // this Studio opened bare: its kept page
+      }
+      if (came && came.path === location.pathname && came.hash === '#' + route()) BACK = { over: String(came.over || '') };
+    } catch (e) { /* no storage, or not ours */ }
+  }
   function go(r) { try { if (location.hash !== '#' + r) { location.hash = r; return; } } catch (e) { /* sandboxed */ } render(r); }
   window.addEventListener('hashchange', () => render(route()));
   function link(r, attrs, ...kids) {
@@ -568,6 +611,7 @@
     saved = saved || {};
     const ink = { kind, notes: Object.assign({}, saved.notes || {}), strokes: (saved.strokes || []).map((s) => Object.assign({}, s)),
       faces: {}, meshes: Object.assign({}, saved.meshes || {}), where: Object.assign({}, saved.where || {}), moments: Object.assign({}, saved.moments || {}),
+      voice: JSON.parse(JSON.stringify(saved.voice || {})),  // a note spoken on a colour: { file, seconds, text }
       colour: 'red', size: 1, erase: false, on: false, subs: [] };
     for (const [key, byColour] of Object.entries(saved.faces || {})) {
       const m = ink.faces[key] = new Map();
@@ -582,6 +626,7 @@
     if (ink.kind === 'image') { for (const s of ink.strokes) if (s.c !== 'erase') used.add(s.c); for (const c of Object.keys(ink.where)) if (!ink.where[c]) used.delete(c); }
     else for (const m of Object.values(ink.faces)) for (const c of m.values()) used.add(c);
     if (ink.kind === 'model') for (const s of ink.strokes) if (s.c !== 'erase' && ink.where[s.c] !== '') used.add(s.c);  // '' is a colour wholly rubbed out
+    for (const c of Object.keys(ink.voice || {})) if (ink.voice[c]) used.add(c);  // a colour with a spoken note has something in it, painted or not
     return MARK.map(([c]) => c).filter((c) => used.has(c));
   }
   // the marks as they are saved: plain lists, nothing the server has to work out
@@ -590,6 +635,7 @@
     if (!used.length && !Object.values(ink.notes).some((x) => x && x.trim())) return null;
     const out = { kind: ink.kind, notes: {}, where: {} };
     for (const c of used) { out.notes[c] = (ink.notes[c] || '').trim(); out.where[c] = ink.where[c] || ''; }
+    for (const c of used) { const v = ink.voice && ink.voice[c]; if (v && v.file) (out.voice = out.voice || {})[c] = { file: v.file, seconds: v.seconds, text: v.text || '' }; }
     if (ink.kind === 'image') { out.strokes = ink.strokes; out.size = ink.imageSize || null; }
     else {
       out.faces = {}; out.meshes = {}; out.moments = {};
@@ -1373,7 +1419,53 @@
   }
 
   // the tools: mark on or off, a colour, the brush, rub out, undo, clear; and a note for each colour used
-  function markTools(ink, live) {
+  // ---------------------------------------------------------------- spoken notes (voice.js)
+  const voiceOk = () => !STATIC && !!window.StudioVoice;
+  if (voiceOk()) StudioVoice.setup({ toast: (m) => toast(m) });
+  // the words go after what the note already says
+  const joinNote = (note, text) => { const was = String(note || '').replace(/\s+$/, ''); return was ? was + ' ' + text : text; };
+  const warmVoice = () => { API.voiceReady().catch(() => {}); };  // the words are wanted soon: the model loads while the user speaks
+  // a recording kept beside a batch's marks: on a mark (m3), a colour, or the candidate's own note ("note")
+  function batchVoice(cid, key) {
+    const b = S.batch;
+    return { before: warmVoice,
+      save: async (blob, ext, seconds) => ({ file: (await API.putVoice(b.id, cid, key, ext, blob)).file, seconds }),
+      src: (v) => rel(API.src(fileUrl(b.id, 'marks/' + cid + '/' + v.file))),
+      words: async () => (await API.voiceWords(b.id, cid, key)).text,
+      drop: () => API.putVoice(b.id, cid, key, '', null) };
+  }
+  // a recording held by the page until the note it is part of is sent (marks made in the Library)
+  function heldVoice() {
+    return { before: warmVoice,
+      save: async (blob, ext, seconds) => ({ blob, ext, seconds, url: URL.createObjectURL(blob) }),
+      src: (v) => v.url, words: async (v) => (await API.voiceText(v.blob, v.ext)).text, drop: async () => {} };
+  }
+  // the Record button over what is being marked: start() begins a note on the mark in hand; while one is recorded it stops it
+  function recordButton(start, title) {
+    if (!voiceOk() || !StudioVoice.can()) return null;
+    const b = h('button', { class: 'btn small rec', type: 'button', title: title || null, onclick: (e) => { e.currentTarget.blur(); if (StudioVoice.active()) StudioVoice.stop(); else start(); } });
+    let seen = false;
+    const draw = () => {
+      const on = StudioVoice.active();
+      b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on));
+      b.replaceChildren(h('span', { class: 'dot', 'aria-hidden': 'true' }), on ? 'Stop ' + StudioVoice.clock(StudioVoice.seconds()) : 'Record');
+    };
+    const off = StudioVoice.on(() => { if (b.isConnected) { seen = true; draw(); } else if (seen) off(); });
+    draw();
+    return b;
+  }
+  // spoken notes on the colours of a picture or a model: a control for each colour, and Record for the colour in hand
+  function inkVoice(ink, kit, can) {
+    if (!voiceOk()) return null;
+    const ctl = {};
+    const of = (c) => ctl[c] || (ctl[c] = StudioVoice.control(Object.assign(kit(c), {
+      get: () => ink.voice[c] || null, can,
+      set: (v) => { if (v) ink.voice[c] = v; else delete ink.voice[c]; ink.changed('voice'); },
+      text: (t, v) => { ink.notes[c] = joinNote(ink.notes[c], t); v.text = t; ink.changed('voice'); } })));
+    return { of, button: recordButton(() => { if (can()) of(ink.colour).toggle(); }) };
+  }
+
+  function markTools(ink, live, vk) {
     const marker = { undo: () => live().undo(), clear: () => live().clear(), mode: (on) => live().mode(on) };
     const swatches = MARK.map(([c, hex]) => h('button', { class: 'swatch', type: 'button', title: c, 'aria-label': 'Mark in ' + c, style: '--sw:' + hex,
       onclick: () => { ink.colour = c; ink.erase = false; if (!ink.on) toggle(true); draw(); } }));
@@ -1389,9 +1481,9 @@
       sizes.forEach((b, i) => b.classList.toggle('on', i === ink.size)); rub.classList.toggle('on', ink.on && ink.erase);
     }
     draw();
-    return h('div', { class: 'grp marktools' }, pen, h('span', { class: 'swatches' }, swatches), h('span', { class: 'sizes' }, sizes), rub, undo, clear, live().scrub || null);
+    return h('div', { class: 'grp marktools' }, pen, h('span', { class: 'swatches' }, swatches), h('span', { class: 'sizes' }, sizes), rub, undo, clear, vk ? vk.button : null, live().scrub || null);
   }
-  function markNotes(ink, editableNow, goto) {
+  function markNotes(ink, editableNow, goto, vk) {
     const box = h('div', { class: 'marknotes' }), fields = {};
     function draw() {
       const used = inkUsed(ink);
@@ -1402,15 +1494,17 @@
             oninput: () => { ink.notes[c] = t.value; ink.changed('notes'); } });
           t.disabled = !editableNow();
           const when = h('button', { class: 'btn small moment', type: 'button', title: 'Go to it', onclick: (e) => { e.preventDefault(); if (goto) goto(ink.moments[c]); } });
-          fields[c] = { row: h('div', { class: 'marknote', style: '--sw:' + MARK_HEX[c] }, h('span', { class: 'sw' }), t, when), t, when };
+          fields[c] = { row: h('div', { class: 'marknote', style: '--sw:' + MARK_HEX[c] }, h('span', { class: 'sw' }), t, when, vk ? vk.of(c).el : null), t, when };
         }
+        if (document.activeElement !== fields[c].t && fields[c].t.value !== (ink.notes[c] || '')) fields[c].t.value = ink.notes[c] || '';  // words spoken into it
+        if (vk) vk.of(c).draw();
         const mo = ink.moments && ink.moments[c];
         fields[c].when.hidden = !mo; if (mo) fields[c].when.textContent = mo.clip + ' ' + mo.t.toFixed(2) + ' s';
         box.insertBefore(fields[c].row, box.children[i] || null);
       });
       box.hidden = !used.length;
     }
-    ink.subs.push((what) => { if (what === 'marks') draw(); });
+    ink.subs.push((what) => { if (what === 'marks' || what === 'voice') draw(); });
     draw();
     return box;
   }
@@ -1544,7 +1638,7 @@
     tl.undo = () => {
       if (!tl.past.length) return false;
       const now = new Map(tl.spans.map((s) => [s.id, s]));
-      tl.spans = JSON.parse(tl.past.pop()).map((s) => (now.has(s.id) ? Object.assign(s, { note: now.get(s.id).note }) : s));
+      tl.spans = JSON.parse(tl.past.pop()).map((s) => { const n = now.get(s.id); if (!n) return s; delete s.voice; return Object.assign(s, { note: n.note }, n.voice ? { voice: n.voice } : {}); });  // and so does a note spoken since
       if (!tl.get(tl.chosen)) tl.chosen = null;
       tl.changed('marks');
       return true;
@@ -1574,6 +1668,7 @@
         if (s.facts) o.facts = s.facts;
         if (s.strokes && s.strokes.length) o.strokes = s.strokes;
         if (s.box) o.box = s.box;  // on a clip: a part of the picture, in shares of the frame
+        if (s.voice && s.voice.file) o.voice = { file: s.voice.file, seconds: s.voice.seconds, text: s.voice.text || '' };  // a note spoken on it
         return o;
       });
       return out;
@@ -1745,12 +1840,16 @@
         onfocus: () => tl.choose(get()),
         onkeydown: (e) => { if (e.key === 'Escape') { note.blur(); e.preventDefault(); e.stopPropagation(); } } });  // Esc leaves the box; the next one closes the closer look
       const told = h('div', { class: 'told' });
-      const el = h('div', { class: 'timemark', 'data-id': id }, h('div', { class: 'head' }, play, num, sw, when, del), h('div', { class: 'tags' }, tags), note, told);
-      return { el, num, sw, when, tags, play, del, note, told };
+      const vc = opts.voice ? StudioVoice.control(Object.assign(opts.voice(id), {
+        get: () => (get() || {}).voice || null, can: () => opts.editable(),
+        set: (v) => { const s = get(); if (!s) return; if (v) s.voice = v; else delete s.voice; tl.changed('marks'); },
+        text: (t, v) => { const s = get(); if (!s) return; s.note = joinNote(s.note, t); v.text = t; note.value = s.note; tl.changed('marks'); } })) : null;
+      const el = h('div', { class: 'timemark', 'data-id': id }, h('div', { class: 'head' }, play, num, sw, when, del), h('div', { class: 'tags' }, tags), note, vc ? vc.el : null, told);
+      return { el, num, sw, when, tags, play, del, note, told, vc };
     }
     function draw(what) {
       const list = tl.sorted(), can = opts.editable(), looping = opts.looping ? opts.looping() : null;
-      for (const [id, r] of rows) if (!tl.get(id)) { r.el.remove(); rows.delete(id); }
+      for (const [id, r] of rows) if (!tl.get(id)) { r.el.remove(); if (r.vc) r.vc.gone(); rows.delete(id); }
       list.forEach((s, i) => {
         let r = rows.get(s.id);
         if (!r) { r = make(s.id); rows.set(s.id, r); }
@@ -1764,22 +1863,39 @@
         r.el.classList.toggle('on', s.id === tl.chosen);
         r.play.classList.toggle('on', s.id === looping); r.play.innerHTML = s.id === looping ? ICON_STOP : ICON_PLAY;
         if (box.children[i] !== r.el) box.insertBefore(r.el, box.children[i] || null);
+        if (r.vc) r.vc.draw();
       });
       if (!list.length) { none.textContent = opts.none ? opts.none() : 'No marks yet.'; box.append(none); } else none.remove();
       if ((what === 'chosen' || what === 'marks') && rows.get(tl.chosen)) rows.get(tl.chosen).el.scrollIntoView({ block: 'nearest' });
     }
     tl.subs.push((what) => { if (what !== 'notes') draw(what); });
     draw();
-    return { el: box, draw, focus(id) { const r = rows.get(id); if (r && !r.note.disabled) r.note.focus(); } };
+    return { el: box, draw, focus(id) { const r = rows.get(id); if (r && !r.note.disabled) r.note.focus(); }, voice(id) { const r = rows.get(id); return r ? r.vc : null; } };
+  }
+  // Record on a sound or a clip: it holds where it is, and the note is spoken on the chosen mark when the playhead is on
+  // it, else on a new moment dropped where the playhead is. While one is being recorded, it stops it
+  function spanRecord(tl, tp, can, list) {
+    return () => {
+      if (!voiceOk()) return;
+      if (StudioVoice.active()) { StudioVoice.stop(); return; }
+      if (!can()) return;
+      tp.hold();
+      const t = tp.time(), c = tl.get(tl.chosen);
+      const on = c && (c.t1 > c.t0 ? t >= c.t0 - 0.05 && t <= c.t1 + 0.05 : Math.abs(t - c.t0) <= 0.25);
+      const s = on ? c : tl.add(t);
+      const v = s && list().voice(s.id);
+      if (v) v.toggle();
+    };
   }
 
   // the tools over the media: drop a moment where the playhead is, undo, clear. can() is the view's own word on whether
   // its marks can be changed now, as for the keys and the lane; canClear() is asked for Clear all, which also works
   // while the marks are on another file than the one on screen
-  function spanTools(tl, tp, can, canClear) {
+  function spanTools(tl, tp, can, canClear, record) {
     const act = (label, title, ok, fn) => h('button', { class: 'btn small', type: 'button', title, onclick: (e) => { e.currentTarget.blur(); if (ok()) fn(); } }, label);
     return h('div', { class: 'grp marktools' },
       act('Moment', 'M', can, () => tl.add(tp.time())),
+      record ? recordButton(record, 'V') : null,
       act('Undo', 'Ctrl+Z', can, () => { if (!tl.undo()) toast('Nothing to undo'); }),
       act('Clear all', null, canClear || can, () => tl.clear()));
   }
@@ -1800,6 +1916,7 @@
       if (key === 'Home') { tp.seek(0); return mine(); }
       if (key === 'End') { tp.seek(tp.length()); return mine(); }
       if (key === 'm') { if (can && !e.repeat) tl.add(tp.time()); return mine(); }
+      if (key === 'v' && opts.record) { if (!e.repeat) opts.record(); return mine(); }  // speak a note here; V again stops it
       if (key === '[' || key === ']') { const s = tl.beside(key === ']' ? 1 : -1, tp.time()); if (s) { tl.choose(s); tp.seek(s.t0); } return mine(); }
       if (key === 'Delete' || key === 'Backspace') { const s = tl.get(tl.chosen); if (s && can) tl.remove(s); return mine(); }
       if (key === 'Enter' && tl.chosen && opts.note) { opts.note(tl.chosen); return mine(); }
@@ -2245,7 +2362,8 @@
         };
         tl.describe = (s) => { if (!snd) thin = true; return soundWhere(s, tl, snd); };
         list = spanList(tl, { editable, when: spanWhen, goto: (s) => tp.seek(s.t0), loop: spanLoop(tl, tp), looping: () => tp.looping(),
-          none: () => (o.editable() ? 'No marks yet.' : 'No marks.') });
+          none: () => (o.editable() ? 'No marks yet.' : 'No marks.'), voice: o.voice || null });
+        api.record = o.voice ? spanRecord(tl, tp, editable, () => list) : null;
         side.replaceChildren(list.el);
         lane = spanLane(strip, tl, map, { editable, seek: (t) => tp.seek(t) });
         tl.subs.push((what) => {
@@ -2253,7 +2371,7 @@
           if (what !== 'notes') drawMarks();
           if (what === 'marks') say();
         });
-        api.keys = spanKeys(tl, tp, { editable, note: (id) => list.focus(id),
+        api.keys = spanKeys(tl, tp, { editable, note: (id) => list.focus(id), record: api.record,
           more: (e, key) => { if (key === '+' || key === '=') { zoomAt(centre(), 1.6); return true; } if (key === '-' || key === '_') { zoomAt(centre(), 1 / 1.6); return true; } return false; } });
         const on = tl.spans.length && files.find((f) => f.name === tl.file);
         if (on && on !== cur) load(on); else if (len()) ready(); else say();
@@ -2878,7 +2996,8 @@
         hadBox.clear(); boxSeen.clear(); boxKey = '';
         for (const s of tl.spans) { boxSeen.set(s.id, boxSig(s)); if (s.box) hadBox.add(s.id); }
         list = spanList(tl, { editable, when: listWhen, goto: (s) => tp.seek(s.t0), loop: spanLoop(tl, tp), looping: () => tp.looping(),
-          none: () => bad || (o.editable() ? 'No marks yet.' : 'No marks.') });
+          none: () => bad || (o.editable() ? 'No marks yet.' : 'No marks.'), voice: o.voice || null });
+        api.record = o.voice ? spanRecord(tl, tp, editable, () => list) : null;
         side.replaceChildren(list.el);
         lane = spanLane(strip, tl, map, { editable, seek: (t) => tp.seek(t), fixed: pinned });
         tl.subs.push((what) => {
@@ -2894,7 +3013,7 @@
           }
           drawLane(); drawInk(); drawBoxes();
         });
-        api.keys = spanKeys(tl, tp, { editable, note: (id) => list.focus(id), more: (e, key) => {
+        api.keys = spanKeys(tl, tp, { editable, note: (id) => list.focus(id), record: api.record, more: (e, key) => {
           if (e.code === 'Comma' || key === ',' || key === '<') { step(e.shiftKey ? -10 : -1); return true; }
           if (e.code === 'Period' || key === '.' || key === '>') { step(e.shiftKey ? 10 : 1); return true; }
           if (key === 'i' || key === 'o') { if (editable() && !e.repeat) edge(key === 'i'); return true; }
@@ -2938,7 +3057,8 @@
       }).catch(failed));
     };
     el.classList.toggle('boxkey', view.kind === 'video' && editable());  // R draws a box on a clip, so the Redo call shows no key
-    view.attach(tl, { editable, flush: send, broken: () => { if (tools) tools.hidden = true; el.classList.remove('boxkey'); } });
+    view.attach(tl, { editable, flush: send, broken: () => { if (tools) tools.hidden = true; el.classList.remove('boxkey'); },
+      voice: voiceOk() ? (id) => batchVoice(cand.id, id) : null });
     tl.subs.push((what) => {
       // a change can come late, from a clip held after its closer look was closed (its frames a second, measured then): it
       // is dropped once the page has gone to another batch or another closer look has opened, which may be of this same clip
@@ -2947,7 +3067,7 @@
       pending = true; clearTimeout(timer); timer = setTimeout(send, 1500);
     });
     S.markFlush = send;
-    if (editable()) bar.after(tools = h('div', { class: 'tools overtools' }, spanTools(tl, view.tp, () => view.can(), editable), view.tools || null));
+    if (editable()) bar.after(tools = h('div', { class: 'tools overtools' }, spanTools(tl, view.tp, () => view.can(), editable, view.record), view.tools || null));
     return null;
   }
 
@@ -2959,11 +3079,12 @@
     const view = clip ? clipView(named, {}) : soundView([named], {});
     const tl = newSpans(null, view.kind);
     let busy = false, tools = null;  // busy: the note is being sent
-    view.attach(tl, { editable: () => true, broken: () => { if (tools) tools.hidden = true; } });
+    view.attach(tl, { editable: () => true, broken: () => { if (tools) tools.hidden = true; }, voice: voiceOk() ? () => heldVoice() : null });
     const words = h('textarea', { class: 'field', rows: 2, placeholder: 'Note', 'aria-label': 'A note on the whole thing' });
     // while the note is being sent the view stays: a clip's pictures are frames read from the clip itself
     const close = () => {
       if (busy) { toast('Still sending the note'); return; }
+      if (voiceOk() && StudioVoice.active()) StudioVoice.stop();
       document.removeEventListener('keydown', key); view.destroy(); el.remove(); document.body.style.overflow = '';
     };
     const key = (e) => {
@@ -2984,8 +3105,11 @@
         const lines = ['Marks on ' + s.title + ' (' + s.id + ', ' + f.label + '), ' + (clip ? 'a clip ' + tl.length.toFixed(2) + ' s' : 'a sound ' + clock(tl.length)) + ' long. The picture of them is attached; each mark is quoted with when it is. KEEP: that part must stay as it is. CUT: that stretch goes.'];
         if (words.value.trim()) lines.push('', words.value.trim());
         lines.push('');
-        data.spans.forEach((m, i) => lines.push('- ' + (i + 1) + '. ' + tagWord(m) + ' (' + m.c + '): ' + (m.note ? '"' + m.note + '"' : '(no note)') + (m.where ? '. Where: ' + m.where : '') + (own.has(m.id) ? '. Its own picture: ' + ownName(i) : '') + (boxed(m, i) ? '; ' + boxed(m, i) : '')));
+        const spoken = (m) => (tl.get(m.id) || {}).voice || null, voiceName = (m, i) => 'marks ' + s.id + ' mark ' + (i + 1) + ' voice.' + spoken(m).ext;
+        data.spans.forEach((m, i) => lines.push('- ' + (i + 1) + '. ' + tagWord(m) + ' (' + m.c + '): ' + (m.note ? '"' + m.note + '"' : '(no note)') + (m.where ? '. Where: ' + m.where : '') + (own.has(m.id) ? '. Its own picture: ' + ownName(i) : '') + (boxed(m, i) ? '; ' + boxed(m, i) : '')
+          + (spoken(m) ? '. Spoken; the recording: ' + voiceName(m, i) : '')));
         const files = blob ? [new File([blob], 'marks ' + s.id + '.png', { type: 'image/png' })] : [];
+        data.spans.forEach((m, i) => { if (spoken(m)) files.push(new File([spoken(m).blob], voiceName(m, i), { type: spoken(m).blob.type })); });
         data.spans.forEach((m, i) => { for (const p of ['', ...BOXED.map(([x]) => x)]) if (own.has(m.id + p)) files.push(new File([own.get(m.id + p)], ownName(i, p), { type: 'image/png' })); });
         const made = (await API.addNote(lines.join('\n'), '', false)).note;
         await sendFiles(made.id, files);
@@ -2995,7 +3119,7 @@
     const bar = h('div', { class: 'bar' }, h('h3', {}, 'Mark ' + s.title), h('span', { class: 'hint' }, f.label),
       h('button', { class: 'btn small', type: 'button', onclick: close }, 'Close (Esc)'));
     const el = h('div', { class: 'over marking', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Mark ' + s.title }, bar,
-      tools = h('div', { class: 'tools overtools' }, spanTools(tl, view.tp, () => view.can(), () => true), view.tools || null),
+      tools = h('div', { class: 'tools overtools' }, spanTools(tl, view.tp, () => view.can(), () => true, view.record), view.tools || null),
       h('div', { class: 'panes' }, h('div', { class: 'pane' }, view.el)),
       h('div', { class: 'side marking timed' }, words, send));
     document.body.append(el); document.body.style.overflow = 'hidden';
@@ -3004,6 +3128,7 @@
   const seq = { token: 0 };
 
   // ------------------------------------------------------------------- shell
+  const hubLink = (hub) => hub + (hub.includes('?') ? '&' : '?') + 'hub=1';  // asked for by name: the menu stays, where a bare start goes to the kept place
   function top(r) {
     const st = S.state, mine = st.batches.filter((b) => b.status === 'open' || b.status === 'draft').length;
     const confirmQ = st.test_runs.reduce((n, p) => n + p.reports.filter((x) => x.triage.status === 'fixed' && x.triage.confirmed == null).length, 0);
@@ -3012,7 +3137,7 @@
       count ? h('span', { class: 'count' + (hot ? ' hot' : '') }, String(count)) : null);
     return h('header', { class: 'top' },
       h('div', { class: 'brand' }, link('overview', { class: 'name' }, h('b', {}, 'Noc'), 'Studio'),
-        st.hub ? h('a', { class: 'proj', href: st.hub, title: 'Your other projects' }, st.project || '', h('span', { 'aria-hidden': 'true' }, ' ▾'))
+        st.hub ? h('a', { class: 'proj', href: hubLink(st.hub), title: 'Your other projects' }, st.project || '', h('span', { 'aria-hidden': 'true' }, ' ▾'))
           : h('small', {}, st.project || '')),
       h('nav', { class: 'nav', 'aria-label': 'Sections' }, tab('overview', 'Overview'), tab('inbox', 'Inbox', mine, true), tab('notes', 'Notes', noteQ, true), st.static || st.site ? null : tab('talk', 'Talk'), tab('library', 'Library'), tab('decisions', 'Decisions', st.decisions.length), tab('build', 'Build'), st.has_test_runs === false ? null : tab('test_runs', 'Test runs', confirmQ, true)),
       h('span', { class: 'spacer' }),
@@ -3021,7 +3146,7 @@
       st.launch ? h('button', { class: 'btn small primary launch-btn', type: 'button', onclick: toggleLaunch }, 'Start Claude') : null,
       wakeChip(),
       st.static ? null : h('button', { class: 'btn small', type: 'button', title: 'N', onclick: openNotePop }, 'Note'),
-      st.hub ? h('a', { class: 'btn small allp', href: st.hub }, 'All projects') : null, scaleControl(), themeControl(),
+      st.hub ? h('a', { class: 'btn small allp', href: hubLink(st.hub) }, 'All projects') : null, scaleControl(), themeControl(),
       st.static ? h('span', { class: 'sample' }, 'Sample data') : null);
   }
   // Send verdicts: tells a session sitting idle at its prompt that there are verdicts for it to check (studiolib/wake.py)
@@ -3209,7 +3334,11 @@
       if (!keep) window.scrollTo(0, 0);
       else if (railAt && $('.rail')) $('.rail').scrollTop = railAt;
       if (S.focus) reveal();
+      const back = BACK; BACK = null;
+      if (back && back.over && r.startsWith('b.') && S.batch && S.batch.candidates.some((c) => c.id === back.over)) openOver([back.over]);  // the closer look that was open
+      keepPlace();
     } catch (err) {
+      if (BACK && S.state) { BACK = null; go('inbox'); return; }  // the kept place is gone (a batch removed): the inbox
       app.replaceChildren(S.state ? top(r) : '', h('main', {}, h('div', { class: 'empty' }, String(err.message || err), ' ', link('inbox', {}, 'Back to the inbox'))));
     }
   }
@@ -3902,8 +4031,13 @@
     const scoreBtns = b.mode === 'question' ? [] : Array.from({ length: 10 }, (_, i) => h('button', { type: 'button', 'aria-label': 'Score ' + (i + 1), onclick: () => setScore(cid, i + 1) }, String(i + 1)));
     const note = h('textarea', { class: 'field', rows: compact ? 2 : 1, placeholder: 'Note', 'aria-label': 'Note on ' + cand.title,
       oninput: () => { entry(cid).note = note.value; changed(null); (S.ui[cid] || []).forEach((fn) => fn(note)); } });
-    const wrap = h('div', { class: 'tverdict' }, h('div', { class: 'calls' }, callBtns), scoreBtns.length ? h('div', { class: 'scores' }, scoreBtns) : null, note);
+    const vc = compact && voiceOk() ? StudioVoice.control(Object.assign(batchVoice(cid, 'note'), { label: 'Record',  // in the closer look the note can be spoken
+      get: () => entry(cid).voice || null, can: editable,
+      set: (v) => { if (v) entry(cid).voice = v; else delete entry(cid).voice; changed(null); },
+      text: (t, v) => { const e = entry(cid); e.note = joinNote(e.note, t); v.text = t; note.value = e.note; changed(null); (S.ui[cid] || []).forEach((fn) => fn(note)); } })) : null;
+    const wrap = h('div', { class: 'tverdict' }, h('div', { class: 'calls' }, callBtns), scoreBtns.length ? h('div', { class: 'scores' }, scoreBtns) : null, vc ? h('div', { class: 'noteline' }, note, vc.el) : note);
     const update = (skip) => {
+      if (vc) vc.draw();
       const e = entry(cid);
       callBtns.forEach((btn) => { const on = btn.dataset.call === e.call; btn.classList.toggle('on', on); btn.setAttribute('aria-pressed', on); btn.disabled = !editable(); });
       scoreBtns.forEach((btn, i) => { btn.classList.toggle('on', e.score === i + 1); btn.classList.toggle('lit', !!e.score && i + 1 < e.score); btn.disabled = !editable(); });
@@ -4283,8 +4417,10 @@
     // meanwhile (its frames a second, measured late) is then sent from the clip while it still stands, and only then is
     // the clip thrown away
     if (S.over.keep && sent && sent.then) { const gone = S.over.destroy, last = () => flush(); S.over.keep(); sent.then(last, last).then(gone, gone); S.over.destroy = () => {}; }
+    if (window.StudioVoice && StudioVoice.active()) StudioVoice.stop();  // what was being said is kept
     S.over.destroy(); S.over.el.remove(); S.over = null;
     document.body.style.overflow = '';
+    keepPlace();
     if (S.batch) for (const c of S.batch.candidates) S.ui[c.id] = (S.ui[c.id] || []).filter((fn) => !fn.over);
   }
   function openOver(ids) {
@@ -4333,6 +4469,7 @@
     }
     document.body.append(el); document.body.style.overflow = 'hidden';
     mark();
+    keepPlace();
   }
 
   // marks on a candidate, in the closer look: kept on the verdict, with a picture beside the batch for Claude
@@ -4361,8 +4498,9 @@
       pending = true; clearTimeout(timer); timer = setTimeout(send, 1500);
     });
     S.markFlush = send;
-    if (editable()) bar.after(h('div', { class: 'tools overtools' }, markTools(ink, live)));
-    return markNotes(ink, editable, (mo) => live().goto && live().goto(mo));
+    const vk = inkVoice(ink, (c) => batchVoice(cand.id, c), editable);
+    if (editable()) bar.after(h('div', { class: 'tools overtools' }, markTools(ink, live, vk)));
+    return markNotes(ink, editable, (mo) => live().goto && live().goto(mo), vk);
   }
 
   // marks on something in the Library: they go to Claude as a note, with the marked picture on it
@@ -4376,7 +4514,8 @@
     if (isModel) { view = modelView(f.url, { zoom: true, clip: f.clip }); stage.append(view.el); marker = markModel(view, ink); }
     else { pane = zoomPane(f.url, { t: { z: 1, cx: 0.5, cy: 0.5 }, panes: [] }); stage.append(pane.el); marker = markImage(pane, ink); }
     const words = h('textarea', { class: 'field', rows: 2, placeholder: 'Note', 'aria-label': 'A note on the whole thing' });
-    const close = () => { document.removeEventListener('keydown', key); if (view) view.destroy(); if (pane && pane.destroy) pane.destroy(); el.remove(); document.body.style.overflow = ''; };
+    const vk = inkVoice(ink, () => heldVoice(), () => true);
+    const close = () => { if (vk && StudioVoice.active()) StudioVoice.stop(); document.removeEventListener('keydown', key); if (view) view.destroy(); if (pane && pane.destroy) pane.destroy(); el.remove(); document.body.style.overflow = ''; };
     const key = (e) => { if (e.key === 'Escape' && !/^(TEXTAREA|INPUT)$/.test((e.target || {}).tagName || '')) { close(); e.stopPropagation(); } };
     const send = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
       const used = inkUsed(ink);
@@ -4386,19 +4525,22 @@
         const lines = ['Marks on ' + s.title + ' (' + s.id + ', ' + f.label + '). The marked picture is attached; each colour is quoted with where it is.'];
         if (words.value.trim()) lines.push('', words.value.trim());
         lines.push('');
-        for (const c of used) lines.push('- ' + c + ': ' + (ink.notes[c] && ink.notes[c].trim() ? '"' + ink.notes[c].trim() + '"' : '(no note)') + (ink.where[c] ? '. Where: ' + ink.where[c] : ''));
+        const voiceName = (c) => 'marks ' + s.id + ' ' + c + ' voice.' + ink.voice[c].ext;
+        for (const c of used) lines.push('- ' + c + ': ' + (ink.notes[c] && ink.notes[c].trim() ? '"' + ink.notes[c].trim() + '"' : '(no note)') + (ink.where[c] ? '. Where: ' + ink.where[c] : '') + (ink.voice[c] ? '. Spoken; the recording: ' + voiceName(c) : ''));
         const blob = await marker.picture();
         const made = (await API.addNote(lines.join('\n'), '', false)).note;
-        if (blob) { const file = new File([blob], 'marks ' + s.id + '.png', { type: 'image/png' }); await sendFiles(made.id, [file]); }
+        const files = blob ? [new File([blob], 'marks ' + s.id + '.png', { type: 'image/png' })] : [];
+        for (const c of used) if (ink.voice[c]) files.push(new File([ink.voice[c].blob], voiceName(c), { type: ink.voice[c].blob.type }));
+        if (files.length) await sendFiles(made.id, files);
         close(); await afterNote('Noted, with the marked picture');
       } catch (e) { toast(e.message); send.disabled = false; }
     } }, 'Send as a note');
     const bar = h('div', { class: 'bar' }, h('h3', {}, 'Mark ' + s.title), h('span', { class: 'hint' }, f.label),
       h('button', { class: 'btn small', type: 'button', onclick: close }, 'Close (Esc)'));
     const el = h('div', { class: 'over marking', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Mark ' + s.title }, bar,
-      h('div', { class: 'tools overtools' }, markTools(ink, () => marker)),
+      h('div', { class: 'tools overtools' }, markTools(ink, () => marker, vk)),
       h('div', { class: 'panes' }, stage),
-      h('div', { class: 'side marking' }, h('div', {}, markNotes(ink, () => true, (mo) => marker.goto && marker.goto(mo))), h('div', {}, words, h('div', { class: 'jf' }, send))));
+      h('div', { class: 'side marking' }, h('div', {}, markNotes(ink, () => true, (mo) => marker.goto && marker.goto(mo), vk)), h('div', {}, words, h('div', { class: 'jf' }, send))));
     document.body.append(el); document.body.style.overflow = 'hidden';
     document.addEventListener('keydown', key);
     marker.mode(true);

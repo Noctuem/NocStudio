@@ -267,6 +267,18 @@ copies never hand out the same one. The Studio's records merge field by field, s
 rarely clash. The page shows **Synced** when the copies match, and **Not synced** with the reason
 when they don't. `tool/deploy/` holds the container and the cron script.
 
+Add the page to the phone's home screen and it is an app of its own: one app for every project,
+which opens where you left it (the project, the page, the closer look). With Push turned on, a new
+batch in any project rings the phone, and a tap opens that batch.
+
+In the closer look a note can be spoken: Record, say it, Stop. On a clip or a sound it lands on a
+mark at the playhead; on a picture or a model, on the colour in hand. The recording is kept beside
+the batch at once, and its words are written into the note for you to edit. The words come from a
+transcription service (`[voice] url = "http://host:port"`, anything that takes
+`POST /api/transcribe` with a file and answers JSON with `text`) or from faster-whisper on the
+machine itself when it is installed. Both are set in `studio.local.toml` beside the tool, and
+`studio.py voice` says which is in use.
+
 ### Samples to try it on
 
 Every Studio comes with made-up batches, one for each kind of work, so you can try the whole

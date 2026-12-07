@@ -19,11 +19,17 @@ self.addEventListener('notificationclick', (e) => {
   e.notification.close();
   const url = (e.notification.data || {}).url || self.registration.scope;
   e.waitUntil((async () => {
-    const want = new URL(url), wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const same = wins.find((c) => { const u = new URL(c.url); return u.origin === want.origin && u.pathname === want.pathname; });
-    if (same) { // that Studio is open already: bring it forward and let it move to the card
-      try { await same.focus(); } catch (err) { /* it may not take focus */ }
-      same.postMessage({ studio: 'open', url });
+    const want = new URL(url), scope = self.registration.scope;
+    const wins = (await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).filter((c) => c.url.startsWith(scope));
+    const at = (c) => { const u = new URL(c.url); return u.origin === want.origin && u.pathname === want.pathname; };
+    // that Studio's own page when it is open, else any page of the app (the menu, another project), the one in front first
+    const win = wins.find(at) || wins.find((c) => c.focused) || wins.find((c) => c.visibilityState === 'visible') || wins[0];
+    if (win) {
+      let shown = win;
+      try { shown = (await win.focus()) || win; } catch (err) { /* it may not take focus */ }
+      if (at(win)) { shown.postMessage({ studio: 'open', url }); return; }  // the same page: it moves to the card, nothing loads again
+      try { if (await shown.navigate(url)) return; } catch (err) { /* a page this worker does not control cannot be sent */ }
+      shown.postMessage({ studio: 'open', url });  // so it goes there itself (push.js)
       return;
     }
     if (self.clients.openWindow) await self.clients.openWindow(url);

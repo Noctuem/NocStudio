@@ -375,8 +375,38 @@ def cmd_skill(a):
     sys.stdout.write(text)
 
 
+def voice_line(v, note: str, pad: str) -> None:
+    """A spoken note under the note it made: the recording, and the words as transcribed where the note differs."""
+    if not v:
+        return
+    print(f"{pad}spoken" + (f", {v['seconds']:g} s" if v["seconds"] else "") + f"; the recording: {v['file'] or '(not here)'}")
+    if v["text"] and v["text"] != (note or "").strip():
+        print(f"{pad}as transcribed: \"{v['text']}\"")
+    elif not v["text"] and not note:
+        print(f"{pad}it has no transcript: `studio.py voice` says why")
+
+
+def cmd_voice(a):
+    """Spoken notes: how they are turned into words here, and the words of one recording."""
+    from studiolib import voice
+    cfg, ways = voice.settings(), voice.ways()
+    if a.file:
+        got = voice.transcribe(a.file)
+        print(got["text"])
+        return
+    print("Spoken notes are transcribed by: " + (", then ".join(
+        f"{cfg['url']} (http)" if w == "http" else f"faster-whisper {cfg['model']} on this machine (local)" for w in ways) or "nothing"))
+    if not ways:
+        print("  set [voice] in studio.local.toml beside the tool: url = \"http://<service>:<port>\" (it takes POST /api/transcribe), "
+              "or install faster-whisper for backend = \"local\"")
+
+
 def cmd_todo(a):
     s = Studio(find_home(a.home))
+    for batch_id in s.batch_ids():  # notes spoken where nothing could transcribe them get their words here, when that works
+        batch = s.load_batch(batch_id)
+        if batch["status"] == "submitted" and '"voice"' in json.dumps(batch["verdict"]):
+            s.voice_fill(batch)
     items = s.todo()
     for item in items:
         if item["action"] in ("another_round", "ship_and_iterate"):
@@ -424,6 +454,7 @@ def cmd_todo(a):
                 label = f" ({row['label']})" if row.get("label") else ""
                 note = f" \"{row['note']}\"" if row.get("note") else ""
                 print(f"   {name.rstrip('s'):7} {row['candidate']}{label}: {row['title']}{score}{note}")
+                voice_line(row.get("voice"), row.get("note", ""), "           ")
                 if row.get("edited"):
                     print(f"           the user edited it; their version: {row['edited']}")
                 marks = row.get("marks")
@@ -438,6 +469,7 @@ def cmd_todo(a):
                           + f"; the sheet: {marks['picture'] or '(not saved; ask them to open it again)'}")
                     for m in marks["spans"]:
                         print(f"             {span_head(m, marks['on'])}: " + (f"\"{m['note']}\"" if m["note"] else "(no note)"))
+                        voice_line(m.get("voice"), m["note"], "                     ")
                         if m["where"]:
                             print(f"                     where: {m['where']}")
                         if m["picture"]:
@@ -452,6 +484,7 @@ def cmd_todo(a):
                     for m in marks["colours"]:
                         said = f"\"{m['note']}\"" if m["note"] else "(no note)"
                         print(f"             {m['colour']:7} {said}" + (f"\n                     at {m['where']}" if m["where"] else ""))
+                        voice_line(m.get("voice"), m["note"], "                     ")
         print("   do:")
         for k, step in enumerate(item["steps"], 1):
             print(f"     {k}. {step}")
@@ -1182,6 +1215,10 @@ def main(argv=None) -> int:
     c.add_argument("--ntfy", default=None, help="set: an ntfy topic address, such as https://ntfy.sh/<a long secret topic>; \"\" for none")
     c.add_argument("--webhook", default=None, help="set: an address that takes a JSON POST (Discord, Slack, your own); \"\" for none")
     c.set_defaults(fn=cmd_notify)
+
+    c = sub.add_parser("voice", help="spoken notes: how they are turned into words here; with a file, its words")
+    c.add_argument("file", nargs="?", default="", help="a recording to transcribe now")
+    c.set_defaults(fn=cmd_voice)
 
     args = p.parse_args(today_names(sys.argv[1:] if argv is None else argv))
     try:
